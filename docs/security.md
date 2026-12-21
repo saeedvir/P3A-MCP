@@ -1,0 +1,185 @@
+# Security Guide
+
+This server exposes filesystem mutation capabilities to remote AI agents. Treat every bearer token as a high-value credential and deploy the server behind HTTPS on a host you control.
+
+## Threat model
+
+In scope:
+
+- A remote client with or without a valid bearer token attempting to read, modify, or delete files outside the configured workspace.
+- Path traversal, absolute paths, symlinks, Windows drive/UNC paths, device names, alternate data streams and control-character tricks.
+- Access to protected files inside the workspace (configuration, `.env*`, keys/certificates, logs, cache, `.git` metadata, excluded build/vendor directories).
+- Malicious or malformed ZIP archives (Zip Slip, absolute/backslash paths, symlink entries, encrypted entries, zip bombs, decompression bombs, overwrite of existing files).
+- Cross-origin / DNS-rebinding requests against a local or internal MCP endpoint.
+- Credential disclosure through configuration files, logs, error messages or token storage.
+- Resource exhaustion through huge requests, oversized files, regex backtracking, deep directory trees, excessive entry counts, or high request rates.
+
+Out of scope (operational responsibilities):
+
+- Compromise of the PHP process, host OS, or the web server itself.
+- A valid token holder intentionally destroying files they are authorized to delete (audit logs record mutations, but the server does not keep backups).
+- Encryption of workspace data at rest (files are stored as-is on the host filesystem).
+- Malicious content placed inside files by an agent — the server only reads/writes text and does not execute workspace code.
+
+## Authentication
+
+- **Bearer token required for every `/mcp` request** (`POST`, `DELETE`, and all other methods). There is no anonymous mode: `auth.enabled` cannot be `false` and `auth.tokens` must contain at least one entry.
+- **Only SHA-256 hashes are stored.** `auth.tokens[].token_sha256` must be 64 lowercase hex characters. A plaintext `"token"` key in a token entry is rejected at configuration load with an explanatory error.
+- **Tokens are generated** with `php bin/assistant.php token:generate` using `random_bytes(32)` (CSPRNG), prefixed `mcp_`, URL-safe Base64 encoded (about 256 bits of entropy). The plaintext token is printed once and never written to disk by the server.
+- **Comparison**: the presented token must match `^Bearer[ \t]+(\S+)$` (case-insensitive `Bearer`), be 16–512 bytes long, and its SHA-256 digest is compared to each configured hash with `hash_equals`. The loop evaluates all entries so timing does not depend on which token matched.
+- **Failures** return HTTP `401`, JSON-RPC error code `1001`, and `WWW-Authenticate: Bearer realm="mcp", error="invalid_token"` without distinguishing which check failed. Failures are audited as `auth.failure` with reason `missing_authorization`, `malformed_authorization`, `invalid_token_length`, or `invalid_token`, plus the client IP.
+- **Token ids** are non-secret identifiers used for audit logs, rate-limit keys and legacy session ownership. Use one token per client/agent so tokens can be revoked independently by removing or replacing the entry in `.assistant-config`.
+- **Health endpoint**: `/health` is public by default (`diagnostics.public_health=true`) and exposes only service metadata (name, version, protocol versions, workspace-readable boolean, extension availability). Set `diagnostics.public_health=false` to require a bearer token on health checks as well.
+
+HTTPS enforcement (`security.require_https=true`, the default) rejects any `/mcp` request that is not detected as HTTPS with HTTP `403`, JSON-RPC code `1002`, and audited `security.violation` event `https.required`. HTTPS is detected from `$_SERVER['HTTPS']` (not `off`/empty) or `SERVER_PORT=443`; behind a TLS-terminating proxy set `security.trust_proxy_headers=true` so the first value of `X-Forwarded-Proto` is honored. Only enable `trust_proxy_headers` when the proxy overwrites client-supplied `X-Forwarded-*` headers.
+
+## Authorization
+
+Authorization is the intersection of two independent layers:
+
+1. **Token scopes** (`auth.tokens[].scopes`), a subset of `read`, `write`, `delete`, `archive`.
+2. **Server-wide capability switches** (`permissions.read`, `write`, `delete`, `archive`). `permissions.read` must stay `true`. Other permissions default to `true` if omitted, but the example config deliberately disables `delete` and `archive`.
+
+`Authorization::effectiveScopes()` computes the allowed scopes in the order `read`, `write`, `delete`, `archive`. Each tool declares all scopes it needs:
+
+| Tool group | Required scopes |
+|---|---|
+| Read tools (read, list, tree, stats, find, search, `zip_list`, `zip_inspect`) | `read` |
+| Create/edit/mutation tools and `set_permissions` | `write` |
+| `delete_file`, `delete_directory` | `delete` |
+| `zip_create`, `zip_add`, `zip_extract` | `write` + `archive` |
+| `delete_archive` | `delete` + `archive` |
+
+Consequences:
+
+- Tools the caller cannot use are **not listed** by `tools/list` (the list depends on the token, hence `cacheScope: "private"` in modern mode).
+- Calling an unauthorized or unknown tool returns JSON-RPC `-32602` with `"Unknown tool: <name>"`; the server does not reveal whether the tool exists.
+- Service-level checks (`Authorization::assertAllowed`) also guard operations where relevant, so a tool gap cannot silently bypass the permission switches.
+
+Recommended scoping: give each agent the smallest set of scopes it needs; keep `permissions.delete=false` and `permissions.archive=false` unless archive/delete workflows are actually required; rotate tokens by issuing a new token id and removing the old one.
+
+## Workspace isolation and path handling
+
+Every path that arrives from a tool call is a **workspace-relative path** resolved by `PathGuard` / `PathResolver`. Before a filesystem call is made:
+
+- Paths are normalized lexically and resolved against the canonical workspace root (`realpath()`), then checked to ensure the resolved path is the root itself or below it. Prefix checks include the directory separator to prevent `/workspace-evil` matching `/workspace`.
+- **Absolute paths** (`/etc/passwd`, `C:\...`, `\\server\share`), **drive-relative paths** (`C:foo`), **UNC paths** and **backslashes** (where they act as separators/escapes) are rejected.
+- **Traversal** (`..` segments, URL-encoded or nested) cannot escape the workspace.
+- **NUL and other control characters** are rejected; Windows **reserved device names** (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, with or without extensions) and trailing dots/spaces are rejected.
+- **Symlinks**: resolution checks the real path of parent directories and of the target. Existing symlinks are never followed out of the workspace. Creating or writing through a symlink that points outside the workspace is refused; `delete_file` can remove a symlink itself without following it; scans and searches skip symlinks. Directory tools and copies (for example `copy_path`) abort rather than silently skipping protected paths or symlinks inside a copied tree.
+- **Protected and denied paths**:
+  - `security.denied_paths` (default: `.env`, `.env.*`, `*.pem`, `*.key`, `.assistant-config`, `.assistant-config.*`) are blocked for read, write, delete, move/copy destination and traversal, matched by filename/path pattern.
+  - The server's own configuration files, log directory and cache directory are protected even if they happen to live inside the workspace. Attempts to access them are denied and logged as security violations.
+  - Default excluded directories (`.git`, `.svn`, `.hg`, `node_modules`, `vendor`, `.cache`, `cache`) and excluded files (`*.log`, `*.tmp`, `*.cache`) are omitted from listings and searches; create/edit tools also respect exclusions/protected patterns where applicable.
+  - Some directory mutations refuse to operate on trees containing protected or denied paths (for example recursive delete and directory copy), and abort.
+- **Error messages** for rejected paths do not include full server paths or stack traces; client-facing messages are short and generic, while details (such as exception class and basename) go to the server log.
+
+## ZIP archive safety
+
+ZIP operations are implemented in `ZipManager` with the native `ZipArchive` extension and explicit defenses:
+
+- **Entry validation before extraction.** Every entry is inspected before any byte is extracted. Extraction is rejected if any entry has:
+  - an absolute path, drive letter, UNC/backslash separator, or `..` traversal component;
+  - a Unix symlink mode (`S_IFLNK`) in external attributes;
+  - encryption (traditional or AES);
+  - malformed/empty names or entries outside the destination resolution.
+  This holds even for selective extraction (`entries` argument): one unsafe entry blocks the extraction.
+- **Zip-bomb limits.**
+  - `archive.max_archive_entries` (default 10,000) caps entries when creating/adding to an archive.
+  - `archive.max_extract_entries` (default 5,000), `archive.max_extract_file_bytes` (default 64 MiB), `archive.max_extract_bytes` (default 128 MiB) cap extraction; `max_extract_file_bytes` must not exceed `max_extract_bytes`.
+  - `archive.max_compression_ratio` (default 200) applies to entries at or above `archive.ratio_check_min_bytes` (default 1 MiB) — both per-entry and total-archive ratios are checked in `zip_inspect`/`zip_extract`.
+  - `archive.max_archive_bytes` (default 256 MiB) caps the resulting archive size on create/add.
+- **Streaming caps.** Extraction streams bytes entry-by-entry and enforces declared sizes and actual bytes written against the limits, so a lying header cannot cause unbounded writes. `limits.max_execution_seconds` (default 30; 0 disables the check) bounds long-running extractions.
+- **No overwrite by default.** `zip_extract` never replaces existing files unless `overwrite=true`. Existing directories are reused; files are created with exclusive semantics.
+- **Rollback.** Files and directories created during a failed extraction are removed; pre-existing files are never modified unless overwrite was requested, and failures leave no partial tree behind.
+- **Creation safety.** `zip_create`/`zip_add` only take workspace-relative sources (skipping symlinks and excluded/protected entries), reject archives that would include themselves, stage updates through a temporary copy and finalize atomically, reject duplicate entry names from overlapping sources, and require `archive` + `write` scopes. `delete_archive` requires `delete` + `archive`.
+- **Inspection first.** `zip_inspect` reports unsafe path counts, symlinks, encrypted entries, ratios, sizes and whether the archive fits extraction limits, without extracting anything. Agents should inspect before extracting.
+
+## Request hardening
+
+- **HTTPS / Host / Origin** (see Authentication above and `SecurityValidator`):
+  - `security.allowed_hosts`: when non-empty, the `Host` header must match one of the listed values (case-insensitive, exact match); otherwise `400`/`1006` (`host.missing`) or `403`/`1002` (`host.rejected`).
+  - `mcp.allowed_origins`: any request containing an `Origin` header must match an exact allowed origin (scheme + host + optional port, no wildcards, no trailing slash); otherwise `403`/`1002` and audited as `origin.rejected`. Requests without `Origin` (normal server-to-server MCP clients) are unaffected. Setting this list is recommended if browser-based clients are ever used; it is also the DNS-rebinding defense for a browser visiting a malicious page while targeting an internal server.
+- **Body limits.** `mcp.max_request_bytes` (default 2 MiB) is checked from `Content-Length` and from the actual body length, returning `413` code `1004`. `Content-Type` must be `application/json` (parameters such as `charset` are tolerated); otherwise `415` code `1005`.
+- **JSON-RPC strictness.** The body must be a single JSON object (batch arrays are rejected with `400` `-32600`). `jsonrpc` must be `"2.0"`, `method` a non-empty string, and `id` (when present) an integer or non-empty string of at most 200 bytes. Parse failures return `400` `-32700`. Request bodies are never logged.
+- **Header mirroring (modern era).** `MCP-Protocol-Version`, `Mcp-Method`, and (for `tools/call`) `Mcp-Name` must match the JSON body; mismatches return `400` `-32020` before any tool executes. `Mcp-Name` may be Base64-encoded as `=?base64?...?=` and must decode to valid UTF-8 without control characters.
+- **Protocol versions.** Only the configured versions are accepted; unsupported versions return `400` `-32022` with `data.supported` and `data.requested`. The config must include `2026-07-28` and at least one legacy version.
+- **Rate limiting.** Fixed-window per-token limit (`rate_limit.max_requests` per `rate_limit.window_seconds`, default 120 per 60 s, enabled by default). Excess requests receive `429` code `1003` with `Retry-After`. State files contain only `window_start` and `count` under a SHA-256-hashed key filename; the raw token id is not stored. Failed auth attempts are not rate-limited per token (there is no valid token id) — rely on the web server/WAF for credential-stuffing protection if needed.
+- **Legacy sessions.** Session ids are 48 hex characters (~192 bits) generated with `random_bytes`; files are named `sha256(sessionId).json`. Sessions are bound to the token id that created them — another valid token using the same session header gets `404`/`1007` (indistinguishable from unknown/expired). Idle sessions expire after `mcp.session_ttl_seconds` (default 3600, min 60) with sliding renewal; expired sessions are deleted on access. `DELETE /mcp` requires a valid session id for the calling token. `SessionStore::validId()` accepts only lowercase hex 32–96 characters, preventing path tricks in the session header.
+- **Response headers.** `/mcp` responses set `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, and a random `X-Request-Id` (also recorded as `trace_id`/`request_id` in logs). Error responses are JSON (`application/json; charset=utf-8`). Stack traces and configuration values are never returned to clients.
+
+## Logging and redaction
+
+Logs are written as JSON lines to `storage/logs/app.log` and `storage/logs/audit.log` (directory configurable via `logging.directory`). In production this directory must not be web-accessible (the bundled `storage/.htaccess` denies access, and the recommended deployment places it outside the document root). Set `logging.enabled=false` to disable all logging; set `logging.level` to `debug`, `info`, `warning` or `error` to filter records.
+
+What is recorded:
+
+- `mcp.request` (debug): method, era, protocol version, token id, trace id — no arguments, no body.
+- `tool.call` (info on success, warning on failure): tool name, redacted argument summary, `ok`, duration, token id, client summary (user-agent truncated to 200 chars, IP), request id, session id, and a truncated error message on failure.
+- `file.mutation` (info): mutating tool name, target path relative to the workspace, token id, client, request id.
+- `session.created` / `session.terminated` (info): token id, session id, protocol version, time, client.
+- `auth.failure`, `security.violation`, `http.rejected`, `mcp.internal_error`, `tool.internal_error`, `http.unhandled_exception`: failure diagnostics.
+
+What is never recorded:
+
+- Raw request bodies, `Authorization` header values, bearer tokens, or `token_sha256` hashes. Legacy session ids are logged in `session.created`/`session.terminated` (and as `session_id` in tool-call context); a session id is a random handle bound to the token and is not accepted as a bearer credential.
+- File contents or tool result payloads, including content returned by `read_file` or written by `create_file`/`write_file`/`append_file` and search match text.
+
+Redaction mechanics:
+
+1. `AuditLogger::summarizeArguments()` inspects up to 12 top-level arguments (recursively to depth 2). Keys matching sensitive names (`content`, `new_content`, `old_text`, `new_text`, `replacement`, `search`, `replace`, `data`, `text`, `token`, `password`, `secret`, `authorization`, `source`, `body`, `patch`) are replaced with `[redacted N bytes]` (or the value type). Other strings are truncated to 160 characters.
+2. `Logger::redact()` recurses through context arrays. String keys matching `/token(?!_id)|authorization|password|secret|content|body/i` are replaced with `[redacted]` (already-summarized `[redacted N bytes]` values are preserved so the audit detail above is visible). Any string value has `Bearer <credential>` substrings replaced with `Bearer [redacted]` and is clipped to 500 characters plus an ellipsis. The `token(?!_id)` lookahead keeps the useful non-secret `token_id` field readable while redacting `token` and `token_sha256`-like keys.
+
+Limitations to understand:
+
+- Redaction is pattern- and key-based, not a DLP system. Avoid placing secrets in fields that are intentionally logged (for example tool names, paths or client user-agent strings). Paths are logged on mutations; do not name files after secrets.
+- Failure messages (for example a validation error quoting a bad argument value) are truncated to 300 characters before logging; tools must not echo large argument contents in error messages.
+- Logs are plain text files protected by filesystem permissions; disk encryption and log shipping are host responsibilities.
+- Rotation: when a write would exceed `logging.max_file_bytes`, the active log is renamed to `.1` and prior rotations shift up; at most `logging.max_files` files are kept (active plus `max_files - 1` rotations). Rotated files older than `logging.retention_days` are removed by the occasional automatic prune and by `php bin/assistant.php logs:prune`.
+
+## Configuration and secret hygiene
+
+- Keep `.assistant-config` outside the web root and readable only by the PHP user (for example `chmod 600`), especially if it contains `${ENV:...}` references or sensitive paths.
+- The example `.assistant-config.example` contains a **placeholder token hash and placeholder workspace path**. Replace both before first use; never deploy it unchanged. Verify with `php bin/assistant.php doctor`.
+- Configuration errors during bootstrap are written to the PHP `error_log` with a generic message; HTTP clients receive only `{"error":{"code":1009,"message":"Server is not configured correctly. Check server logs."}}`.
+- `Config::safeSummary()` and `doctor` never print token hashes or plaintext.
+- `.gitignore` excludes `.assistant-config`, `.assistant-config.local`, `storage/`, `tests/.tmp/`, and log/tmp files. `storage/.gitignore` keeps `storage/` out of version control while preserving `.gitignore`/`.htaccess`.
+- For TLS, terminate HTTPS at Apache/Nginx or the shared-host load balancer; do not disable `require_https` in production.
+- Filesystem permissions: the PHP user needs read/write on the workspace and storage directories. Prefer a dedicated workspace outside the document root (`chmod 750` on the workspace, owned by the PHP user), not a home directory or public_html folder.
+
+## Web server hardening
+
+- **Point the document root at `public/`.** Only `public/index.php` and `public/.htaccess` should be reachable. `src/`, `bin/`, `tests/`, `storage/`, docs, `.assistant-config` and `router.php` must not be web-servable.
+- The bundled root `.htaccess` is a deny-all safety net for hosts that cannot move the document root; the bundled `storage/.htaccess` denies direct access to logs/cache.
+- `public/.htaccess` rewrites non-file requests to `index.php`, forwards the `Authorization` header under CGI/FPM (`E=HTTP_AUTHORIZATION`), disables directory listing, and unsets `X-Powered-By` via `mod_headers`. On Nginx, add the equivalent `fastcgi_param HTTP_AUTHORIZATION $http_authorization;` and a front-controller `try_files` rule (see [deployment.md](deployment.md)).
+- Serve only HTTPS; redirect HTTP to HTTPS at the web server level. Use HSTS if appropriate for the domain.
+- Restrict HTTP methods at the web server if the health endpoint is the only thing needed publicly? The MCP endpoint needs `POST` and `DELETE`; health and root need `GET`.
+- Do not expose PHP error display in production (`display_errors=Off`, `log_errors=On`); the server never sends stack traces itself, but PHP warnings could leak paths if display is on.
+
+## Hardening checklist
+
+- [ ] `.assistant-config` created from the example with a real workspace root and at least one generated token hash; placeholder values removed.
+- [ ] `security.require_https=true`; HTTPS configured and verified.
+- [ ] `security.allowed_hosts` set to the real hostname(s) if the endpoint is exposed beyond localhost.
+- [ ] `mcp.allowed_origins` set only if browser clients are expected; otherwise leave empty and note that any `Origin` header is then rejected.
+- [ ] `permissions.delete=false`, `permissions.archive=false` unless needed; tokens scoped to the minimum required scopes.
+- [ ] `rate_limit.enabled=true` with limits appropriate to the client's request patterns.
+- [ ] Document root points at `public/`; `storage/`, `.assistant-config` and source files are not web-accessible.
+- [ ] `storage/` and workspace owned by the PHP user with least-privilege permissions; logs monitored/backed up as needed.
+- [ ] `php bin/assistant.php doctor` passes; review and accept any `[WARN]` items.
+- [ ] Cron job for `php bin/assistant.php logs:prune` if long retention is needed (rotation also prunes occasionally).
+- [ ] Monitoring/alerting on `security.violation` and `auth.failure` audit events.
+- [ ] Backups of the workspace exist outside this server (delete tools are irreversible).
+
+## Known limitations
+
+- **No OAuth/OIDC or per-user identity.** Authentication is static bearer tokens configured in a file; token rotation requires editing the config. There is no admin UI or token management API.
+- **File-backed state.** Rate-limit and session files rely on local filesystem locks. This is appropriate for a single PHP host; it is not a distributed rate limiter for multi-server clusters or shared storage with weak locking.
+- **Rate limits are per token, not per IP.** Invalid-token floods are only limited by the web server/WAF.
+- **No automatic backups/trash.** Deletions and overwrites are permanent.
+- **Redaction is best-effort pattern matching** (see above).
+- **Workspace must be on a local filesystem with working `realpath()`/symlink semantics.** Network filesystems with unusual symlink behavior or case-insensitive filesystems may weaken path checks; test in your environment.
+- **Binary files cannot be read or written by the text tools** — the server rejects non-UTF-8 content and NUL bytes by design. Archives are handled only as ZIP files via the dedicated ZIP tools.
+- **No SSE/streaming responses**; responses are single JSON documents. Very large outputs are bounded by configured limits and pagination.
+- **`auth.success` is not recorded.** Audit logs cover authentication failures and subsequent authenticated activity (`tool.call`, `session.created`, etc.), not a separate success event for every request.
+- **No database module in v1** (see [architecture.md](architecture.md#future-database-module-extension-path)).
