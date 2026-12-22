@@ -23,7 +23,6 @@ Options -Indexes
     </IfModule>
 </FilesMatch>
 
-# Never execute PHP from writable or data directories.
-<IfModule mod_php.c>
-    php_flag engine off
-</IfModule>
+# Do not add "php_flag engine off" here: this .htaccess also covers public/index.php
+# on mod_php/LiteSpeed hosts, which makes the whole site return
+# "Forbidden: PHP engine is disabled". Access is denied by the rules above instead.
