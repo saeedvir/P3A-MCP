@@ -35,7 +35,7 @@ final class DatabaseExporter
     public function exportTable(string $connection, ?string $database, string $table, string $format, string $where, array $params, ?int $limit, string $order): array
     {
         $driver = $this->manager->driverFor($connection);
-        $quotedTable = $driver->quoteIdentifier($table);
+        $quotedTable = $this->tableRef($driver, $connection, $database, $table);
         $pdo = $this->manager->pdo($connection);
 
         $select = 'SELECT * FROM ' . $quotedTable;
@@ -49,14 +49,20 @@ final class DatabaseExporter
             $select .= ' LIMIT ' . (int) $limit;
         }
 
-        $stmt = $this->prepare($pdo, $select, $params);
-        // The first chunk is fetched before the file header is written because it
-        // carries the column names; chunked fetch() calls keep memory bounded.
-        $queue = $this->fetchChunk($stmt);
+        // Statement preparation and the first chunk are inside the error wrapper so
+        // a driver error never escapes with raw DSN/credential text.
+        try {
+            $stmt = $this->prepare($pdo, $select, $params);
+            // The first chunk is fetched before the file header is written because it
+            // carries the column names; chunked fetch() calls keep memory bounded.
+            $queue = $this->fetchChunk($stmt);
+        } catch (\Throwable $e) {
+            throw new DatabaseException('Export failed: ' . $this->sanitize($e), 0, $e);
+        }
         $columns = $queue === [] ? [] : array_keys($queue[0]);
 
         $file = $this->prepareFile($table, $format);
-        $fh = fopen($file, 'c');
+        $fh = fopen($file, 'wb');
         if ($fh === false) {
             throw new DatabaseException('The export directory is not writable.');
         }
@@ -87,6 +93,17 @@ final class DatabaseExporter
                     fwrite($fh, $line);
                 }
                 $queue = $this->fetchChunk($stmt);
+            }
+            if ($format === 'sql') {
+                $tail = 'COMMIT;' . "\n";
+                $bytes += strlen($tail);
+                if ($bytes > $maxExport) {
+                    throw new DatabaseException(sprintf(
+                        'Export exceeded the %d byte limit. Raise database.max_export_size or narrow the query.',
+                        $maxExport,
+                    ));
+                }
+                fwrite($fh, $tail);
             }
         } catch (\Throwable $e) {
             @fclose($fh);
@@ -129,6 +146,8 @@ final class DatabaseExporter
 
         $files = [];
         $totalRows = 0;
+        $totalBytes = 0;
+        $maxExport = (int) $this->config->get('database.max_export_size', 52_428_800);
         foreach ($tables as $table) {
             $name = (string) ($table['table_name'] ?? $table['name'] ?? '');
             if ($name === '') {
@@ -137,6 +156,19 @@ final class DatabaseExporter
             $result = $this->exportTable($connection, $database === '' ? null : $database, $name, $format, '', [], null, '');
             $files[] = $result['file'];
             $totalRows += (int) $result['rows'];
+            $totalBytes += (int) $result['size_bytes'];
+            if ($totalBytes > $maxExport) {
+                // The per-table cap is not enough for a whole-database export: keep the
+                // protected directory clean rather than leaving a partial snapshot.
+                $dir = $this->exportDir();
+                foreach ($files as $file) {
+                    @unlink($dir . '/' . $file);
+                }
+                throw new DatabaseException(sprintf(
+                    'Database export exceeded the %d byte limit. Raise database.max_export_size or export tables individually.',
+                    $maxExport,
+                ));
+            }
         }
 
         return [
@@ -209,7 +241,13 @@ final class DatabaseExporter
     {
         $dir = $this->exportDir();
         $safeTable = (string) preg_replace('/[^A-Za-z0-9_-]/', '', $table);
-        return $dir . '/export-' . gmdate('Ymd-His') . '-' . $safeTable . '.' . ($format === 'sql' ? 'sql' : 'csv');
+        if ($safeTable === '') {
+            $safeTable = 'table';
+        }
+        $ext = $format === 'sql' ? 'sql' : 'csv';
+        // A random suffix makes same-second exports distinct instead of overwriting
+        // (or reusing) a previous file.
+        return $dir . '/export-' . gmdate('Ymd-His') . '-' . $safeTable . '-' . bin2hex(random_bytes(4)) . '.' . $ext;
     }
 
     /** @param list<string> $columns */
@@ -264,7 +302,7 @@ final class DatabaseExporter
         if (is_string($create) && $create !== '') {
             $head .= rtrim($create, ";") . ";\n\n";
         }
-        $head .= 'START TRANSACTION;' . "\n";
+        $head .= 'BEGIN;' . "\n";
         return fwrite($fh, $head);
     }
 
@@ -313,10 +351,35 @@ final class DatabaseExporter
     {
         $stmt = $pdo->prepare($sql);
         foreach (array_values($params) as $i => $value) {
-            $stmt->bindValue($i + 1, is_bool($value) ? (int) $value : $value);
+            if ($value === null) {
+                $stmt->bindValue($i + 1, null, PDO::PARAM_NULL);
+            } elseif (is_bool($value)) {
+                $stmt->bindValue($i + 1, $value ? 1 : 0, PDO::PARAM_INT);
+            } elseif (is_int($value)) {
+                $stmt->bindValue($i + 1, $value, PDO::PARAM_INT);
+            } else {
+                $stmt->bindValue($i + 1, $value, PDO::PARAM_STR);
+            }
         }
         $stmt->execute();
         return $stmt;
+    }
+
+    /**
+     * Qualify a table with the explicitly requested schema when it differs from the
+     * connection's configured database. SQLite ignores the schema (one file = one DB).
+     */
+    private function tableRef(DatabaseDriverInterface $driver, string $connection, ?string $database, string $table): string
+    {
+        $quoted = $driver->quoteIdentifier($table);
+        if ($driver->driverName() === 'sqlite' || $database === null || $database === '') {
+            return $quoted;
+        }
+        $configured = (string) ($this->manager->connection($connection)['database'] ?? '');
+        if ($database === $configured) {
+            return $quoted;
+        }
+        return $driver->quoteIdentifier($database) . '.' . $quoted;
     }
 
     /**

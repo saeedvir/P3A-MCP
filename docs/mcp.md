@@ -718,12 +718,13 @@ Result: `{ archive, deleted: true }`.
 
 ### Database tools (module `database`; scopes `db_*`, 30 tools)
 
-The database module is registered only when `modules.database=true` and `database.enabled=true`. Every tool takes an optional `connection` argument (a configured connection name; omitted = `database.default_connection`) and works only against those allowlisted connections. `database` optionally selects the target schema for MySQL/MariaDB; for SQLite it is ignored. Credentials never appear in any result, error or log. Column names and table names are validated and identifier-quoted; values are always bound as parameters. Discovery/record tools also accept `database`; pagination uses `page`/`limit` (1-based, bounded) or `limit`/`offset`.
+The database module is registered only when `modules.database=true`, `database.enabled=true` and `permissions.database.enabled=true`. Every tool takes an optional `connection` argument (a configured connection name; omitted = `database.default_connection`) and works only against those allowlisted connections. `database` optionally selects the target schema for MySQL/MariaDB: record, mutation, DDL and export tools qualify the table reference with it (and schema discovery uses it); for SQLite it is ignored. Credentials never appear in any result, error or log. Column names and table names are validated and identifier-quoted; values are always bound as parameters. Discovery/record tools also accept `database`; pagination uses `page`/`limit` (1-based, bounded) or `limit`/`offset`.
 
 Common filter arguments:
 
 - `where`: object mapping `column` to a scalar (equality) or `{"operator": "<op>", "value": <v>}` with operators `=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`, `LIKE`, `NOT LIKE`, `IN`, `NOT IN`, `IS NULL`, `IS NOT NULL` (`IN`/`NOT IN` values are arrays of at most 200 scalars). Column names are validated; values are never interpolated into SQL. Unfiltered updates/deletes are refused.
 - `order_by`: array (max 20) of `"column"` or `"column DESC"`/`"column ASC"`.
+- `columns`: list of selectable columns; `"*"` is accepted only as the sole entry and returns all columns.
 
 #### Discovery and schema inspection (scope `db_read`, 13 tools)
 
@@ -747,11 +748,11 @@ Common filter arguments:
 
 | Tool | Scope | Args | Behavior |
 |---|---|---|---|
-| `db_execute_query` | declared `db_read`; runtime capability depends on statement kind | `connection`, `sql` (REQ, ≤8000), `params` (≤100 scalars), `limit`, `offset` | Exactly one statement per call (multi-statement input is rejected; a trailing semicolon is tolerated). `SELECT`/`SHOW`/`DESCRIBE`/`EXPLAIN` run immediately under `db_read` with row/byte caps and `LIMIT`/`OFFSET`. Write kinds (`INSERT`, `UPDATE`, `CREATE`, `ALTER`, `REPLACE`) require `db_write`/`db_schema` and are confirmation-gated when `database.require_confirmation_for_destructive=true`. Destructive kinds (`DELETE`, `TRUNCATE`, `DROP`, `GRANT`, `CALL`, `SET`, transaction control and anything unrecognized) require the matching capability and **always** return a confirmation preview instead of executing. |
+| `db_execute_query` | declared `db_read`; runtime capability depends on statement kind | `connection`, `sql` (REQ, ≤8000), `params` (≤100 scalars), `limit`, `offset` | Exactly one statement per call (multi-statement input is rejected; a trailing semicolon is tolerated). `SELECT`/`SHOW`/`DESCRIBE`/`EXPLAIN` (and `EXPLAIN` of a read) run immediately under `db_read` with row/byte caps and `LIMIT`/`OFFSET`. Write kinds require the matching capability (`INSERT`/`UPDATE`/`REPLACE` → `db_write`, `CREATE`/`ALTER` → `db_schema`, `DELETE`/`TRUNCATE` → `db_delete`, `DROP` → `db_drop`) and are confirmation-gated when `database.require_confirmation_for_destructive=true`: they return a frozen preview and execute only after `db_confirm_operation`; when the key is `false` they execute directly. `WITH ...` CTEs inherit the main statement's kind, `EXPLAIN` of DML is classified as that DML, and `SELECT ... INTO OUTFILE`/`DUMPFILE` is rejected. Destructive kinds (`DELETE`, `TRUNCATE`, `DROP`, `GRANT`, `CALL`, `SET`, `USE`, `LOCK`, transaction control and anything unrecognized) **always** return a confirmation preview instead of executing. |
 | `db_get_records` | `db_read` | `connection`, `database`, `table` (REQ), `columns`, `where`, `order_by`, `limit`, `offset` | Parameterized `SELECT` of a table. |
 | `db_count_records` | `db_read` | `connection`, `database`, `table` (REQ), `where` | `{ connection, table, count }`. |
-| `db_search_records` | `db_read` | `connection`, `database`, `table` (REQ), `term` (REQ, 1–500), `columns`, `limit`, `offset` | `LIKE %term%` across the listed columns (or all columns when omitted), wildcards escaped. |
-| `db_explain_query` | `db_read` | `connection`, `sql` (REQ) | `EXPLAIN` (MySQL) / `EXPLAIN QUERY PLAN` (SQLite) of a query. |
+| `db_search_records` | `db_read` | `connection`, `database`, `table` (REQ), `term` (REQ, 1–500), `columns`, `limit`, `offset` | `LIKE %term%` across the listed columns (or all columns when omitted), with `!`-escaped wildcards and an explicit `ESCAPE '!'` clause. |
+| `db_explain_query` | `db_read` | `connection`, `sql` (REQ) | `EXPLAIN` (MySQL) / `EXPLAIN QUERY PLAN` (SQLite) of a `SELECT` (including `WITH ... SELECT`); non-SELECT input is rejected. |
 
 #### Mutation tools (7 tools; destructive ones are confirmation-gated)
 
@@ -794,7 +795,7 @@ Confirmation invariants:
 
 - The record is stored under `storage.cache_directory/dbconfirmations/<sha256(operation_id)>.json` and HMAC-SHA256-signed over `operation_id|challenge|operation` using `database.secret` (or a derived key when the secret is empty).
 - Records expire after `database.confirmation_ttl_seconds` (default 300 s) and are bound to the token id that prepared them. A different token cannot confirm or cancel them.
-- Every pending record is **single-use**: it is deleted on success, on cancellation, or on the first rejected attempt (wrong challenge, expired, tampered, foreign token). Replays fail with `Unknown or already executed confirmation operation`.
+- Every pending record is **single-use**: it is deleted on success, on cancellation, or on the first rejected attempt (wrong challenge, expired, tampered, foreign token). Replays fail with `Unknown or already executed confirmation operation`. Malformed or structurally corrupt records are rejected (and removed) instead of being executed; cancellation is owner-token-only and follows the same corrupt-record handling.
 - The stored SQL and parameters are frozen; the operation cannot be modified after preparation. Before execution, every permission layer (module switch, token scope, global permission, connection grant, read-only overrides) is re-checked, so revoking access between prepare and confirm prevents execution.
 - Lifecycle audit events: `db.confirmation.created`, `db.confirmation.executed`, `db.confirmation.rejected` (with `reason`: `unknown_operation`, `invalid_challenge`, `expired`, `tampered`, `foreign_operation`, `cancelled_by_user`). The raw challenge and SQL text are never logged.
 
@@ -802,8 +803,8 @@ Confirmation invariants:
 
 | Tool | Args | Result |
 |---|---|---|
-| `db_export_table` | `connection`, `database`, `table` (REQ), `format` (`csv`/`sql`, default `csv`), `where`, `order_by`, `limit` | Streamed export in bounded chunks to `database.export_directory`; returns `file` (basename only), `rows`, `columns`, `size_bytes`, `duration_ms`. Exceeding `database.max_export_size` aborts and deletes the partial file. |
-| `db_export_database` | `connection`, `database`, `format`, `max_tables` (1–50, default 50) | Exports every table (refuses when the database has more tables than `max_tables`); returns `tables`, `rows`, `files`. |
+| `db_export_table` | `connection`, `database`, `table` (REQ), `format` (`csv`/`sql`, default `csv`), `where`, `order_by`, `limit` | Streamed export in bounded chunks to `database.export_directory`; returns `file` (basename only, unique per export with a timestamp + random suffix), `rows`, `columns`, `size_bytes`, `duration_ms`. SQL exports include `BEGIN;`/`COMMIT;`. Exceeding `database.max_export_size` aborts and deletes the partial file. |
+| `db_export_database` | `connection`, `database`, `format`, `max_tables` (1–50, default 50) | Exports every table (refuses when the database has more tables than `max_tables`); returns `tables`, `rows`, `files`. The total size is checked cumulatively against `database.max_export_size`; an overflow removes all files written in that run. |
 | `db_get_export_status` | — | `{ exports: [{ file, size_bytes, modified }], total }`. |
 
 ### Server diagnostics tools (module `server_info`; scope `server_info`, 6 tools)

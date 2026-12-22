@@ -39,7 +39,7 @@ final class PhpConfigInspector
      */
     public function config(array $requested = []): array
     {
-        $all = ini_get_all();
+        $all = $this->allIni();
         $directives = [];
         foreach ($requested !== [] ? $requested : self::DIRECTIVES as $name) {
             $name = (string) $name;
@@ -58,8 +58,7 @@ final class PhpConfigInspector
      */
     public function directiveValue(?string $name): array
     {
-        $all = ini_get_all();
-        return $this->directive($all, (string) $name);
+        return $this->directive($this->allIni(), (string) $name);
     }
 
     /**
@@ -74,9 +73,9 @@ final class PhpConfigInspector
         if ($this->config->get('permissions.server_info.php_ini_file_read', false) !== true) {
             throw new ToolException('Reading the raw php.ini file is disabled by permissions.server_info.php_ini_file_read.');
         }
-        $path = (string) php_ini_loaded_file();
-        if ($path === '' || !is_file($path) || !is_readable($path)) {
-            return ['file' => $path !== '' ? $path : null, 'note' => 'No loaded php.ini file was reported by PHP.'];
+        $path = $this->loadedFilePath();
+        if ($path === null || !is_file($path) || !is_readable($path)) {
+            return ['file' => $path, 'note' => 'No loaded php.ini file was reported by PHP.'];
         }
 
         $raw = file_get_contents($path, false, null, 0, self::MAX_FILE_BYTES);
@@ -108,7 +107,7 @@ final class PhpConfigInspector
     /** @return array<string, mixed> */
     private function directive(array $all, string $name): array
     {
-        $value = ini_get($name);
+        $value = function_exists('ini_get') ? ini_get($name) : null;
         $sections = $all[$name] ?? [];
         return [
             'value' => $value,
@@ -124,8 +123,26 @@ final class PhpConfigInspector
         return null;
     }
 
+    /** @return array<string, array<string, mixed>> */
+    private function allIni(): array
+    {
+        if (!function_exists('ini_get_all')) {
+            return [];
+        }
+        $all = ini_get_all();
+        return is_array($all) ? $all : [];
+    }
+
     private function loadedFile(): ?string
     {
+        return $this->loadedFilePath();
+    }
+
+    private function loadedFilePath(): ?string
+    {
+        if (!function_exists('php_ini_loaded_file')) {
+            return null;
+        }
         $path = (string) php_ini_loaded_file();
         return $path !== '' ? $path : null;
     }
@@ -133,7 +150,25 @@ final class PhpConfigInspector
     /** @return list<string> */
     private function scannedFiles(): array
     {
+        if (!function_exists('php_ini_scanned_files')) {
+            return [];
+        }
         $scanned = php_ini_scanned_files();
-        return $scanned === false ? [] : array_values($scanned);
+        return self::parseScannedFiles($scanned);
+    }
+
+    /**
+     * php_ini_scanned_files() returns false when no scan directory is configured,
+     * otherwise a comma/newline separated string of scanned ini files.
+     *
+     * @return list<string>
+     */
+    private static function parseScannedFiles(mixed $scanned): array
+    {
+        if (!is_string($scanned) || trim($scanned) === '') {
+            return [];
+        }
+        $files = array_map('trim', explode(',', $scanned));
+        return array_values(array_filter($files, static fn (string $file): bool => $file !== ''));
     }
 }

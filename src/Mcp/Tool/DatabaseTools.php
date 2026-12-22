@@ -8,6 +8,7 @@ use Assistant\Core\Config;
 use Assistant\Database\DatabaseManager;
 use Assistant\Database\Export\DatabaseExporter;
 use Assistant\Database\Query\QueryClassifier;
+use Assistant\Database\Query\SqlBuilder;
 use Assistant\Database\Schema\SchemaInspector;
 use Assistant\Exception\ToolException;
 use Assistant\Logging\AuditLogger;
@@ -101,6 +102,30 @@ final class DatabaseTools
         }
         $configured = (string) ($this->manager->connection($conn)['database'] ?? '');
         return $configured === '' ? null : $configured;
+    }
+
+    /**
+     * Quote a table, qualifying it with an explicitly requested schema when it
+     * differs from the connection's configured database. SQLite ignores schemas.
+     *
+     * @param array<string, mixed> $a
+     */
+    private function tableRef(string $conn, array $a, string $table): string
+    {
+        $driver = $this->manager->driverFor($conn);
+        $quoted = $driver->quoteIdentifier($table);
+        if ($driver->driverName() === 'sqlite') {
+            return $quoted;
+        }
+        $explicit = $this->db($a);
+        if ($explicit === null) {
+            return $quoted;
+        }
+        $configured = (string) ($this->manager->connection($conn)['database'] ?? '');
+        if ($explicit === $configured) {
+            return $quoted;
+        }
+        return $driver->quoteIdentifier($explicit) . '.' . $quoted;
     }
 
     /**
@@ -258,7 +283,7 @@ final class DatabaseTools
      *
      * @param list<array<string, mixed>> $cols
      */
-    private function createTableSql(string $conn, string $table, array $cols, bool $ifNotExists): string
+    private function createTableSql(string $conn, string $table, array $cols, bool $ifNotExists, ?string $tableRef = null): string
     {
         $driver = $this->manager->driverFor($conn);
         $isSqlite = $driver->driverName() === 'sqlite';
@@ -296,7 +321,7 @@ final class DatabaseTools
         return sprintf(
             'CREATE TABLE %s%s (%s)',
             $ifNotExists ? 'IF NOT EXISTS ' : '',
-            $q($table),
+            $tableRef ?? $q($table),
             implode(', ', $lines),
         );
     }
@@ -308,12 +333,17 @@ final class DatabaseTools
      * @param list<string> $drop
      * @return list<string>
      */
-    private function alterTableStatements(string $conn, string $table, array $add, array $drop, ?string $rename): array
+    private function alterTableStatements(string $conn, string $table, array $add, array $drop, ?string $rename, ?string $tableRef = null): array
     {
         $driver = $this->manager->driverFor($conn);
         $q = static fn (string $id): string => $driver->quoteIdentifier($id);
-        $qTable = $q($table);
+        $qTable = $tableRef ?? $q($table);
         $isSqlite = $driver->driverName() === 'sqlite';
+        // Preserve an explicit schema prefix when renaming (MySQL).
+        $prefix = '';
+        if ($tableRef !== null && ($dot = strpos($tableRef, '.')) !== false) {
+            $prefix = substr($tableRef, 0, $dot + 1);
+        }
 
         if ($isSqlite) {
             $statements = [];
@@ -332,7 +362,7 @@ final class DatabaseTools
                 $statements[] = 'ALTER TABLE ' . $qTable . ' DROP COLUMN ' . $q((string) $col);
             }
             if ($rename !== null) {
-                $statements[] = 'ALTER TABLE ' . $qTable . ' RENAME TO ' . $q($rename);
+                $statements[] = 'ALTER TABLE ' . $qTable . ' RENAME TO ' . $prefix . $q($rename);
             }
             return $statements;
         }
@@ -353,7 +383,7 @@ final class DatabaseTools
             $parts[] = 'DROP COLUMN ' . $q((string) $col);
         }
         if ($rename !== null) {
-            $parts[] = 'RENAME TO ' . $q($rename);
+            $parts[] = 'RENAME TO ' . $prefix . $q($rename);
         }
         return ['ALTER TABLE ' . $qTable . ' ' . implode(', ', $parts)];
     }
@@ -711,10 +741,11 @@ final class DatabaseTools
                 $capability = match ($kind) {
                     'delete', 'truncate' => 'delete',
                     'drop' => 'drop',
+                    'create', 'alter' => 'schema',
                     default => 'write',
                 };
                 $this->manager->requireCapability($conn, $capability, $this->scopes($ctx), 'execute a write query');
-                $alwaysConfirm = in_array($kind, ['delete', 'truncate', 'drop', 'grant', 'other', 'call', 'set', 'transaction'], true);
+                $alwaysConfirm = in_array($kind, ['delete', 'truncate', 'drop', 'grant', 'other', 'call', 'set', 'transaction', 'use', 'lock'], true);
                 $confirmWhenFlagged = in_array($kind, ['insert', 'update', 'create', 'alter', 'replace'], true)
                     && $this->config->get('database.require_confirmation_for_destructive', true) === true;
 
@@ -764,10 +795,7 @@ final class DatabaseTools
                 $db = $this->targetDatabase($a, $conn);
 
                 $cols = Input::optionalStringList($a, 'columns', [], 100);
-                $colsSql = $cols === [] ? '*' : implode(', ', array_map(
-                    static fn (string $c): string => $driver->quoteIdentifier($c),
-                    $cols
-                ));
+                $colsSql = SqlBuilder::columns($cols, static fn (string $c): string => $driver->quoteIdentifier($c));
 
                 $where = array_key_exists('where', $a) ? (array) $a['where'] : [];
                 $whereBuilt = $where === [] ? ['clause' => '', 'params' => []] : $this->manager->buildWhere($conn, $where);
@@ -781,7 +809,7 @@ final class DatabaseTools
                 $limit = min(Input::optionalInt($a, 'limit', $maxRows, 1), $maxRows);
                 $offset = Input::optionalInt($a, 'offset', 0, 0);
 
-                $sql = 'SELECT ' . $colsSql . ' FROM ' . $driver->quoteIdentifier($table);
+                $sql = 'SELECT ' . $colsSql . ' FROM ' . $this->tableRef($conn, $a, $table);
                 if ($whereSql !== '') {
                     $sql .= ' WHERE ' . $whereSql;
                 }
@@ -815,7 +843,7 @@ final class DatabaseTools
                 $db = $this->targetDatabase($a, $conn);
                 $where = array_key_exists('where', $a) ? (array) $a['where'] : [];
                 $whereBuilt = $where === [] ? ['clause' => '', 'params' => []] : $this->manager->buildWhere($conn, $where);
-                $sql = 'SELECT COUNT(*) AS n FROM ' . $driver->quoteIdentifier($table);
+                $sql = 'SELECT COUNT(*) AS n FROM ' . $this->tableRef($conn, $a, $table);
                 if ($whereBuilt['clause'] !== '') {
                     $sql .= ' WHERE ' . $whereBuilt['clause'];
                 }
@@ -861,15 +889,15 @@ final class DatabaseTools
                     throw new ToolException('No searchable columns found for table "' . $table . '".');
                 }
 
-                $like = '%' . str_replace(['%', '_'], ['\\%', '\\_'], $term) . '%';
+                $like = '%' . str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $term) . '%';
                 $parts = [];
                 $params = [];
                 foreach ($columns as $col) {
                     $driver->quoteIdentifier($col); // validates
-                    $parts[] = $driver->quoteIdentifier($col) . ' LIKE ?';
+                    $parts[] = $driver->quoteIdentifier($col) . " LIKE ? ESCAPE '!'";
                     $params[] = $like;
                 }
-                $sql = 'SELECT * FROM ' . $driver->quoteIdentifier($table) . ' WHERE (' . implode(' OR ', $parts) . ')';
+                $sql = 'SELECT * FROM ' . $this->tableRef($conn, $a, $table) . ' WHERE (' . implode(' OR ', $parts) . ')';
                 $maxRows = (int) $this->config->get('database.max_result_rows', 500);
                 $limit = min(Input::optionalInt($a, 'limit', $maxRows, 1), $maxRows);
                 $offset = Input::optionalInt($a, 'offset', 0, 0);
@@ -893,9 +921,13 @@ final class DatabaseTools
                 $conn = $this->conn($a);
                 $this->manager->requireCapability($conn, 'read', $this->scopes($ctx), 'explain a query');
                 $sql = Input::requiredString($a, 'sql', 8000, 1);
+                $classified = (new QueryClassifier())->classify($sql);
+                if ($classified['kind'] !== 'select') {
+                    throw new ToolException('db_explain_query only accepts SELECT statements (including WITH ... SELECT).');
+                }
                 $driver = $this->manager->driverFor($conn);
                 $prefix = $driver->driverName() === 'sqlite' ? 'EXPLAIN QUERY PLAN ' : 'EXPLAIN ';
-                $result = $this->manager->executeRead($conn, $prefix . $sql, [], null, null);
+                $result = $this->manager->executeRead($conn, $prefix . $classified['statement'], [], null, null);
                 return ['connection' => $conn] + $result->toArray();
             },
             self::readOnly()
@@ -945,7 +977,7 @@ final class DatabaseTools
                     }
                     $params[] = $value;
                 }
-                $sql = sprintf('INSERT INTO %s (%s) VALUES (%s)', $driver->quoteIdentifier($table), implode(', ', $cols), implode(', ', $marks));
+                $sql = sprintf('INSERT INTO %s (%s) VALUES (%s)', $this->tableRef($conn, $a, $table), implode(', ', $cols), implode(', ', $marks));
                 $result = $this->manager->executeWrite($conn, $sql, $params);
                 $this->audit->record('db.mutation', ['action' => 'insert_record', 'connection' => $conn, 'table' => $table, 'affected' => $result->affected]);
                 return ['connection' => $conn, 'table' => $table, 'inserted' => $result->affected, 'last_insert_id' => $result->lastInsertId, 'duration_ms' => $result->durationMs];
@@ -983,7 +1015,7 @@ final class DatabaseTools
                     $params[] = $value;
                 }
                 $where = $this->manager->buildWhere($conn, $this->whereFilters($a));
-                $sql = 'UPDATE ' . $driver->quoteIdentifier($table) . ' SET ' . implode(', ', $sets) . ' WHERE ' . $where['clause'];
+                $sql = 'UPDATE ' . $this->tableRef($conn, $a, $table) . ' SET ' . implode(', ', $sets) . ' WHERE ' . $where['clause'];
                 $result = $this->manager->executeWrite($conn, $sql, array_merge($params, $where['params']));
                 $this->audit->record('db.mutation', ['action' => 'update_record', 'connection' => $conn, 'table' => $table, 'affected' => $result->affected]);
                 return ['connection' => $conn, 'table' => $table, 'updated' => $result->affected, 'duration_ms' => $result->durationMs];
@@ -1008,7 +1040,7 @@ final class DatabaseTools
                 $driver = $this->manager->driverFor($conn);
                 $db = $this->targetDatabase($a, $conn);
                 $where = $this->manager->buildWhere($conn, $this->whereFilters($a));
-                $quotedTable = $driver->quoteIdentifier($table);
+                $quotedTable = $this->tableRef($conn, $a, $table);
                 $sql = 'DELETE FROM ' . $quotedTable . ' WHERE ' . $where['clause'];
                 $estimate = $this->manager->estimateRows($this->manager->pdo($conn), $quotedTable, $where['clause'], $where['params']);
 
@@ -1054,9 +1086,10 @@ final class DatabaseTools
                 $ifNotExists = Input::optionalBool($a, 'if_not_exists', false);
                 $dropIfExists = Input::optionalBool($a, 'drop_if_exists', false);
 
-                $createSql = $this->createTableSql($conn, $table, $cols, $ifNotExists);
+                $tableRef = $this->tableRef($conn, $a, $table);
+                $createSql = $this->createTableSql($conn, $table, $cols, $ifNotExists, $tableRef);
                 $statements = $dropIfExists
-                    ? ['DROP TABLE IF EXISTS ' . $this->manager->driverFor($conn)->quoteIdentifier($table), $createSql]
+                    ? ['DROP TABLE IF EXISTS ' . $tableRef, $createSql]
                     : [$createSql];
 
                 if ($dropIfExists) {
@@ -1108,7 +1141,8 @@ final class DatabaseTools
                     throw new ToolException('Provide at least one of add_columns, drop_columns or rename_table.');
                 }
 
-                $statements = $this->alterTableStatements($conn, $table, $add, $drop, $rename);
+                $tableRef = $this->tableRef($conn, $a, $table);
+                $statements = $this->alterTableStatements($conn, $table, $add, $drop, $rename, $tableRef);
                 $destructive = $drop !== [];
 
                 if ($destructive) {
@@ -1130,10 +1164,11 @@ final class DatabaseTools
                     ], 'Data in dropped columns is permanently lost.');
                 }
 
-                $last = null;
-                foreach ($statements as $sql) {
-                    $last = $this->manager->executeWrite($conn, $sql, []);
-                }
+                $last = $this->manager->executeStatements(
+                    $conn,
+                    array_map(static fn (string $sql): array => ['sql' => $sql, 'params' => []], $statements),
+                    $this->manager->driverFor($conn)->driverName() === 'sqlite',
+                );
                 $this->audit->record('db.mutation', ['action' => 'alter_table', 'connection' => $conn, 'table' => $table]);
                 return ['connection' => $conn, 'table' => $table, 'altered' => true, 'sql' => $statements, 'duration_ms' => $last?->durationMs];
             },
@@ -1155,7 +1190,7 @@ final class DatabaseTools
                 $table = Input::requiredString($a, 'table', 128, 1);
                 $driver = $this->manager->driverFor($conn);
                 $db = $this->targetDatabase($a, $conn);
-                $quotedTable = $driver->quoteIdentifier($table);
+                $quotedTable = $this->tableRef($conn, $a, $table);
                 $sql = $driver->driverName() === 'sqlite' ? 'DELETE FROM ' . $quotedTable : 'TRUNCATE TABLE ' . $quotedTable;
                 $estimate = $this->manager->estimateRows($this->manager->pdo($conn), $quotedTable, '', []);
 
@@ -1196,7 +1231,7 @@ final class DatabaseTools
                 $driver = $this->manager->driverFor($conn);
                 $db = $this->targetDatabase($a, $conn);
                 $ifExists = Input::optionalBool($a, 'if_exists', false);
-                $sql = 'DROP TABLE ' . ($ifExists ? 'IF EXISTS ' : '') . $driver->quoteIdentifier($table);
+                $sql = 'DROP TABLE ' . ($ifExists ? 'IF EXISTS ' : '') . $this->tableRef($conn, $a, $table);
 
                 $operation = [
                     'action' => 'drop_table',
@@ -1238,16 +1273,23 @@ final class DatabaseTools
                 $opId = Input::requiredString($a, 'operation_id', 32, 32);
                 $challenge = Input::requiredString($a, 'challenge', 96, 32);
 
-                $record = $this->manager->confirmations()->confirm($opId, $challenge, $this->tokenId($ctx));
+                $record = $this->manager->confirmations()->confirm(
+                    $opId,
+                    $challenge,
+                    $this->tokenId($ctx),
+                    function (array $op) use ($ctx): void {
+                        $this->manager->revalidateOperation($op, $this->scopes($ctx));
+                    },
+                );
                 $op = $record['operation'];
-                $this->manager->revalidateOperation($op, $this->scopes($ctx));
 
                 $conn = (string) $op['connection'];
                 $start = hrtime(true);
-                $lastResult = null;
-                foreach ((array) ($op['statements'] ?? []) as $stmt) {
-                    $lastResult = $this->manager->executeWrite($conn, (string) $stmt['sql'], (array) ($stmt['params'] ?? []));
-                }
+                $lastResult = $this->manager->executeStatements(
+                    $conn,
+                    array_values(array_filter((array) ($op['statements'] ?? []), 'is_array')),
+                    $this->manager->driverFor($conn)->driverName() === 'sqlite',
+                );
 
                 $this->audit->record('db.mutation', [
                     'action' => (string) ($op['action'] ?? 'confirmed'),

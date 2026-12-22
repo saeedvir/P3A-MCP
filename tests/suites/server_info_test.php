@@ -259,6 +259,16 @@ return [
         }
     },
 
+    'php_config_scanned_files_parses_ini_scanned_files_string_or_false' => static function (): void {
+        $method = new ReflectionMethod(Assistant\Server\PhpConfigInspector::class, 'parseScannedFiles');
+        $method->setAccessible(true);
+        Assert::same([], $method->invoke(null, false));
+        Assert::same([], $method->invoke(null, ''));
+        Assert::same([], $method->invoke(null, "  \n "));
+        Assert::same(['/a/php.ini'], $method->invoke(null, '/a/php.ini'));
+        Assert::same(['/a/one.ini', '/b/two.ini'], $method->invoke(null, " /a/one.ini,\n/b/two.ini \n"));
+    },
+
     'database_info_reports_connections_without_credentials_and_skips_when_disabled' => static function (): void {
         $env = DbTestEnv::create();
         $t = DbTestEnv::TOKEN_FULL;

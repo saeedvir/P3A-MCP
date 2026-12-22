@@ -17,8 +17,9 @@ use RuntimeException;
  * Nothing is executed.
  *
  * Phase B (confirm): the only path to execution. The challenge is verified,
- * the record is deleted before the query runs (replay-safe), permissions are
- * rechecked, and the frozen operation is executed exactly as stored.
+ * the record is atomically claimed/removed before the query runs (replay-safe
+ * even under concurrent confirms), permissions are rechecked via the optional
+ * pre-execution callback, and the frozen operation is executed exactly as stored.
  *
  * Records live under storage/cache/dbconfirmations (outside the public document
  * root), one JSON file per operation, named by SHA-256 of the operation id so
@@ -94,9 +95,11 @@ final class ConfirmationManager
      * Validate a confirmation and atomically mark the operation as consumed.
      * Returns the frozen operation payload. Execution happens after this call.
      *
+     * @param callable(array<string, mixed>): void|null $beforeExecute Revalidation hook run after
+     *        the record is consumed but before the "executed" audit event is recorded.
      * @return array{operation: array<string, mixed>, token_id: string}
      */
-    public function confirm(string $operationId, string $challenge, string $tokenId): array
+    public function confirm(string $operationId, string $challenge, string $tokenId, ?callable $beforeExecute = null): array
     {
         $id = $this->normalizeId($operationId);
         $file = $this->fileFor($id);
@@ -104,27 +107,56 @@ final class ConfirmationManager
             $this->audit->record('db.confirmation.rejected', ['operation_id' => $id, 'token_id' => $tokenId, 'reason' => 'unknown_operation'], 'warning');
             throw new ConfirmationException('Unknown or already executed operation id.');
         }
-        $record = $this->loadRecord($file);
 
+        // Exclusive claim: rename is atomic on both POSIX and Windows, so two
+        // concurrent confirmations cannot both proceed with the same record.
+        $claim = $this->claim($file);
+        if ($claim === null) {
+            $this->audit->record('db.confirmation.rejected', ['operation_id' => $id, 'token_id' => $tokenId, 'reason' => 'unknown_operation'], 'warning');
+            throw new ConfirmationException('Unknown or already executed operation id.');
+        }
+
+        try {
+            $record = $this->loadRecord($claim);
+        } catch (RuntimeException) {
+            $this->reject($claim, $id, $tokenId, 'corrupt_record');
+            throw new ConfirmationException('The confirmation record is invalid or has been corrupted.');
+        }
+
+        if (!hash_equals((string) $record['operation_id'], $id)) {
+            $this->reject($claim, $id, $tokenId, 'corrupt_record');
+            throw new ConfirmationException('The confirmation record is invalid or has been corrupted.');
+        }
         if (!hash_equals((string) $record['token_id'], $tokenId)) {
-            $this->reject($file, $id, $tokenId, 'foreign_operation');
+            $this->reject($claim, $id, $tokenId, 'foreign_operation');
             throw new ConfirmationException('This confirmation belongs to a different token.');
         }
         if ((int) $record['expires_at'] < time()) {
-            $this->reject($file, $id, $tokenId, 'expired');
+            $this->reject($claim, $id, $tokenId, 'expired');
             throw new ConfirmationException('The confirmation has expired. Request a new confirmation.');
         }
-        if (!hash_equals((string) $record['hmac'], $this->sign($id, (string) $record['challenge'], $record['operation']))) {
-            $this->reject($file, $id, $tokenId, 'tampered');
+        try {
+            $expectedHmac = $this->sign($id, (string) $record['challenge'], $record['operation']);
+        } catch (\Throwable) {
+            $this->reject($claim, $id, $tokenId, 'tampered');
+            throw new ConfirmationException('The confirmation record failed integrity verification.');
+        }
+        if (!hash_equals((string) $record['hmac'], $expectedHmac)) {
+            $this->reject($claim, $id, $tokenId, 'tampered');
             throw new ConfirmationException('The confirmation record failed integrity verification.');
         }
         if (!is_string($challenge) || strlen($challenge) < 32 || !hash_equals((string) $record['challenge'], $challenge)) {
-            $this->reject($file, $id, $tokenId, 'invalid_challenge');
+            $this->reject($claim, $id, $tokenId, 'invalid_challenge');
             throw new ConfirmationException('The confirmation challenge is invalid.');
         }
 
-        // Single-use: remove the record before the caller executes the operation.
-        @unlink($file);
+        // Single-use: remove the consumed record before the caller executes anything.
+        if (!$this->remove($claim)) {
+            throw new DatabaseException('Failed to consume the confirmation record.');
+        }
+        if ($beforeExecute !== null) {
+            $beforeExecute($record['operation']);
+        }
         $this->audit->record('db.confirmation.executed', [
             'operation_id' => $id,
             'token_id' => $tokenId,
@@ -146,22 +178,41 @@ final class ConfirmationManager
         if (!is_file($file)) {
             return false;
         }
-        $record = $this->loadRecord($file);
+        // Claim first: a concurrent confirm/cancel must not both act on one record.
+        $claim = $this->claim($file);
+        if ($claim === null) {
+            return false;
+        }
+        try {
+            $record = $this->loadRecord($claim);
+        } catch (RuntimeException) {
+            $this->reject($claim, $id, $tokenId, 'corrupt_record');
+            throw new ConfirmationException('The confirmation record is invalid or has been corrupted.');
+        }
         if (!hash_equals((string) $record['token_id'], $tokenId)) {
+            // Put a foreign record back untouched; only its owner may consume it.
+            @rename($claim, $file);
             throw new ConfirmationException('This confirmation belongs to a different token.');
         }
-        @unlink($file);
+        if (!hash_equals((string) $record['operation_id'], $id)) {
+            $this->reject($claim, $id, $tokenId, 'corrupt_record');
+            throw new ConfirmationException('The confirmation record is invalid or has been corrupted.');
+        }
+        if (!$this->remove($claim)) {
+            throw new DatabaseException('Failed to cancel the confirmation record.');
+        }
         $this->audit->record('db.confirmation.rejected', ['operation_id' => $id, 'token_id' => $tokenId, 'reason' => 'cancelled_by_user']);
         return true;
     }
 
     /**
-     * Opportunistic cleanup of expired records (no cron required).
+     * Opportunistic cleanup of expired records and stale abandoned claims (no cron required).
      */
     public function cleanup(): int
     {
         $removed = 0;
-        foreach (glob($this->dir() . '/*.json') ?: [] as $file) {
+        $dir = $this->dir();
+        foreach (glob($dir . '/*.json') ?: [] as $file) {
             try {
                 $record = $this->loadRecord($file);
             } catch (RuntimeException) {
@@ -174,7 +225,26 @@ final class ConfirmationManager
                 $removed++;
             }
         }
+        $ttl = max(60, (int) $this->config->get('database.confirmation_ttl_seconds', 300));
+        foreach (glob($dir . '/*.claim') ?: [] as $file) {
+            $mtime = @filemtime($file);
+            if (is_int($mtime) && $mtime < time() - $ttl) {
+                @unlink($file);
+                $removed++;
+            }
+        }
         return $removed;
+    }
+
+    private function claim(string $file): ?string
+    {
+        $claim = $file . '.' . bin2hex(random_bytes(4)) . '.claim';
+        return @rename($file, $claim) ? $claim : null;
+    }
+
+    private function remove(string $file): bool
+    {
+        return @unlink($file);
     }
 
     private function reject(string $file, string $operationId, string $tokenId, string $reason): void
@@ -199,16 +269,35 @@ final class ConfirmationManager
         return hash_hmac('sha256', $payload, $key);
     }
 
+    /**
+     * @return array{operation_id: string, token_id: string, challenge: string, expires_at: int, operation: array<string, mixed>, hmac: string}
+     */
     private function loadRecord(string $file): array
     {
-        $raw = file_get_contents($file);
+        $raw = @file_get_contents($file);
         if ($raw === false) {
             throw new RuntimeException('Unreadable confirmation record.');
         }
-        $record = json_decode($raw, true);
+        try {
+            $record = json_decode($raw, true, 16, JSON_THROW_ON_ERROR);
+        } catch (\JsonException) {
+            throw new RuntimeException('Corrupt confirmation record.');
+        }
         if (!is_array($record)) {
             throw new RuntimeException('Corrupt confirmation record.');
         }
+        foreach (['operation_id', 'token_id', 'challenge', 'hmac'] as $key) {
+            if (!isset($record[$key]) || !is_string($record[$key]) || $record[$key] === '') {
+                throw new RuntimeException('Corrupt confirmation record.');
+            }
+        }
+        if (!isset($record['expires_at']) || !is_int($record['expires_at'])) {
+            throw new RuntimeException('Corrupt confirmation record.');
+        }
+        if (!isset($record['operation']) || !is_array($record['operation']) || array_is_list($record['operation'])) {
+            throw new RuntimeException('Corrupt confirmation record.');
+        }
+        /** @var array{operation_id: string, token_id: string, challenge: string, expires_at: int, operation: array<string, mixed>, hmac: string} $record */
         return $record;
     }
 

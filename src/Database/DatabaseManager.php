@@ -160,6 +160,47 @@ final class DatabaseManager
     }
 
     /**
+     * Execute a frozen list of write statements on a single connection. When
+     * $atomic is true and the driver supports transactional DDL (SQLite), all
+     * statements are rolled back together if a later one fails.
+     *
+     * @param list<array{sql: string, params?: array<int|string, mixed>}> $statements
+     */
+    public function executeStatements(string $connection, array $statements, bool $atomic = false): ?QueryResult
+    {
+        if ($statements === []) {
+            return null;
+        }
+        $pdo = $this->pdo($connection);
+        $ownTransaction = $atomic && !$pdo->inTransaction();
+        if ($ownTransaction) {
+            $pdo->beginTransaction();
+        }
+        try {
+            $last = null;
+            foreach ($statements as $statement) {
+                $last = $this->executor->execute(
+                    $pdo,
+                    (string) ($statement['sql'] ?? ''),
+                    (array) ($statement['params'] ?? []),
+                    null,
+                    null,
+                    allowWrite: true,
+                );
+            }
+            if ($ownTransaction) {
+                $pdo->commit();
+            }
+            return $last;
+        } catch (\Throwable $e) {
+            if ($ownTransaction && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
+    }
+
+    /**
      * Estimate how many rows a WHERE clause affects, for confirmation previews.
      *
      * @param list<mixed> $params
@@ -173,7 +214,15 @@ final class DatabaseManager
         try {
             $stmt = $pdo->prepare($sql);
             foreach ($params as $i => $v) {
-                $stmt->bindValue($i + 1, is_bool($v) ? (int) $v : $v);
+                if ($v === null) {
+                    $stmt->bindValue($i + 1, null, PDO::PARAM_NULL);
+                } elseif (is_bool($v)) {
+                    $stmt->bindValue($i + 1, $v ? 1 : 0, PDO::PARAM_INT);
+                } elseif (is_int($v)) {
+                    $stmt->bindValue($i + 1, $v, PDO::PARAM_INT);
+                } else {
+                    $stmt->bindValue($i + 1, $v, PDO::PARAM_STR);
+                }
             }
             $stmt->execute();
             $value = $stmt->fetchColumn();
@@ -223,18 +272,23 @@ final class DatabaseManager
      */
     public function revalidateOperation(array $operation, array $tokenScopes): void
     {
-        $capability = match ((string) ($operation['action'] ?? '')) {
-            'delete_records', 'truncate_table', 'execute_sql_delete', 'execute_sql_truncate' => 'delete',
-            'drop_table', 'execute_sql_drop' => 'drop',
-            'create_table', 'alter_table' => 'schema',
-            default => 'write',
-        };
+        $capability = self::capabilityForAction((string) ($operation['action'] ?? ''));
         $this->requireCapability(
             (string) $operation['connection'],
             $capability,
             $tokenScopes,
             'execute confirmed database operation',
         );
+    }
+
+    private static function capabilityForAction(string $action): string
+    {
+        return match ($action) {
+            'delete_records', 'truncate_table', 'execute_sql_delete', 'execute_sql_truncate' => 'delete',
+            'drop_table', 'execute_sql_drop' => 'drop',
+            'create_table', 'alter_table', 'execute_sql_create', 'execute_sql_alter' => 'schema',
+            default => 'write',
+        };
     }
 
     private function scopeForCapability(string $capability): string

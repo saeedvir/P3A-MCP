@@ -221,6 +221,15 @@ final class SqliteDriver implements DatabaseDriverInterface
         foreach ($this->foreignKeys($pdo, $database, $table) as $fk) {
             $out[] = ['type' => 'FOREIGN KEY', 'name' => $fk['constraint_name'], 'columns' => (string) $fk['column_name'], 'referenced_table' => (string) $fk['referenced_table_name'], 'referenced_columns' => $fk['referenced_column_name']];
         }
+        foreach ($this->indexes($pdo, $database, $table) as $index) {
+            if (($index['unique'] ?? false) === true && ($index['origin'] ?? '') !== 'pk') {
+                $out[] = [
+                    'type' => 'UNIQUE',
+                    'name' => (string) $index['index_name'],
+                    'columns' => implode(',', (array) ($index['columns'] ?? [])),
+                ];
+            }
+        }
         return $out;
     }
 
@@ -269,7 +278,9 @@ final class SqliteDriver implements DatabaseDriverInterface
     private function ensureTable(PDO $pdo, string $table): void
     {
         $this->validateIdentifier($table);
-        $row = $pdo->query('SELECT COUNT(*) FROM sqlite_master WHERE name=' . $this->quoteLiteral($table))->fetchColumn();
+        $row = $pdo->query(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table', 'view') AND name=" . $this->quoteLiteral($table)
+        )->fetchColumn();
         if ((int) $row === 0) {
             throw new DatabaseException("Table not found: " . $table);
         }

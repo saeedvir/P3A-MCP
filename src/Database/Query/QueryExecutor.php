@@ -49,11 +49,18 @@ final class QueryExecutor
         $statement = $classified['statement'];
         $bindParams = array_values($params);
 
-        // Append LIMIT/OFFSET to plain SELECTs that do not already set one.
+        // Append LIMIT/OFFSET to plain SELECTs that do not already set one. A
+        // trailing semicolon is stripped first (appending after it would be a
+        // second statement), and the clause is put on a new line so a trailing
+        // line comment cannot swallow it.
         if ($limit !== null && $kind === 'select' && !preg_match('/\bLIMIT\s+\?/i', $statement) && !preg_match('/\bLIMIT\s+\d/i', $statement)) {
             $limit = max(1, $limit);
             $offset = max(0, (int) $offset);
-            $statement .= ' LIMIT ' . $limit;
+            $base = rtrim($statement);
+            if (str_ends_with($base, ';')) {
+                $base = rtrim(substr($base, 0, -1));
+            }
+            $statement = $base . "\nLIMIT " . $limit;
             if ($offset > 0) {
                 $statement .= ' OFFSET ' . $offset;
             }
@@ -63,10 +70,7 @@ final class QueryExecutor
         try {
             $stmt = $pdo->prepare($statement);
             foreach (array_values($bindParams) as $i => $value) {
-                if (is_bool($value)) {
-                    $value = $value ? 1 : 0;
-                }
-                $stmt->bindValue($i + 1, $value);
+                $this->bindValue($stmt, $i + 1, $value);
             }
             $stmt->execute();
             $durationMs = (hrtime(true) - $start) / 1_000_000;
@@ -142,8 +146,12 @@ final class QueryExecutor
                         $clean[$column] = ['_binary_b64' => base64_encode($value)];
                         continue;
                     }
-                    if (function_exists('mb_strlen') && mb_strlen($value) > self::MAX_CELL_CHARS) {
-                        $value = mb_substr($value, 0, self::MAX_CELL_CHARS) . '…';
+                    if (function_exists('mb_strlen')) {
+                        if (mb_strlen($value) > self::MAX_CELL_CHARS) {
+                            $value = mb_substr($value, 0, self::MAX_CELL_CHARS) . '…';
+                        }
+                    } elseif (preg_match('/^.{' . (self::MAX_CELL_CHARS + 1) . '}/us', $value) === 1) {
+                        $value = (preg_match('/^.{' . self::MAX_CELL_CHARS . '}/us', $value, $m) === 1 ? $m[0] : substr($value, 0, self::MAX_CELL_CHARS)) . '…';
                     }
                     $clean[$column] = $value;
                 } else {
@@ -166,7 +174,8 @@ final class QueryExecutor
         if (is_string($json) && strlen($json) <= $maxBytes) {
             return $rows;
         }
-        // Drop rows from the tail until the payload fits (or one row remains).
+        // Drop rows from the tail until the payload fits. A single row that alone
+        // exceeds the cap is omitted (and the result is still marked truncated).
         $end = count($rows);
         while ($end > 1) {
             $end = (int) floor($end / 2);
@@ -176,7 +185,22 @@ final class QueryExecutor
                 return $trimmed;
             }
         }
-        return array_slice($rows, 0, 1);
+        $first = array_slice($rows, 0, 1);
+        $json = json_encode($first, JSON_INVALID_UTF8_SUBSTITUTE);
+        return is_string($json) && strlen($json) <= $maxBytes ? $first : [];
+    }
+
+    private function bindValue(\PDOStatement $stmt, int $position, mixed $value): void
+    {
+        if ($value === null) {
+            $stmt->bindValue($position, null, PDO::PARAM_NULL);
+        } elseif (is_bool($value)) {
+            $stmt->bindValue($position, $value ? 1 : 0, PDO::PARAM_INT);
+        } elseif (is_int($value)) {
+            $stmt->bindValue($position, $value, PDO::PARAM_INT);
+        } else {
+            $stmt->bindValue($position, $value, PDO::PARAM_STR);
+        }
     }
 
     /**

@@ -275,4 +275,43 @@ return [
         Assert::contains('"reason":"cancelled_by_user"', $audit);
         Assert::notContains((string) $preview['challenge'], $audit);
     },
+
+    'corrupt_or_malformed_confirmation_records_are_rejected_cleanly_and_removed' => static function (): void {
+        $env = DbTestEnv::create();
+        DbTestEnv::fixture($env);
+        $full = DbTestEnv::TOKEN_FULL;
+
+        // 1) Malformed JSON.
+        $p1 = confirm_delete_preview($env, $full, 1);
+        $file1 = confirm_file($env, (string) $p1['operation_id']);
+        file_put_contents($file1, "{not valid json\n");
+        $msg = confirm_fail($env, $full, 'db_confirm_operation', [
+            'operation_id' => $p1['operation_id'],
+            'challenge' => $p1['challenge'],
+        ]);
+        Assert::contains('invalid or has been corrupted', $msg);
+        Assert::false(is_file($file1), 'malformed record removed');
+        Assert::same(3, confirm_rows($env, $full, 'users'));
+
+        // 2) Valid JSON but missing required record fields.
+        $p2 = confirm_delete_preview($env, $full, 1);
+        $file2 = confirm_file($env, (string) $p2['operation_id']);
+        file_put_contents($file2, json_encode(['operation_id' => $p2['operation_id']]) . "\n");
+        $msg = confirm_fail($env, $full, 'db_confirm_operation', [
+            'operation_id' => $p2['operation_id'],
+            'challenge' => $p2['challenge'],
+        ]);
+        Assert::contains('invalid or has been corrupted', $msg);
+        Assert::false(is_file($file2));
+        Assert::same(3, confirm_rows($env, $full, 'users'));
+
+        // 3) Corrupt record encountered by cancel is rejected and removed too.
+        $p3 = confirm_delete_preview($env, $full, 1);
+        $file3 = confirm_file($env, (string) $p3['operation_id']);
+        file_put_contents($file3, "[]\n");
+        $msg = confirm_fail($env, $full, 'db_cancel_operation', ['operation_id' => $p3['operation_id']]);
+        Assert::contains('invalid or has been corrupted', $msg);
+        Assert::false(is_file($file3));
+        Assert::contains('"reason":"corrupt_record"', $env->readLog('audit.log'));
+    },
 ];

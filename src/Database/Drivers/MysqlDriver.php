@@ -83,8 +83,8 @@ final class MysqlDriver implements DatabaseDriverInterface
         foreach ($rows as $row) {
             $name = strval(reset($row));
             // System databases are not useful to an agent and are not user data.
-            if ($name === 'information_schema' || $name === 'mysql'
-                || str_starts_with($name, 'performance_schema') || str_starts_with($name, 'sys')) {
+            // Match exact names only, so a user database like "systems_app" is kept.
+            if (in_array(strtolower($name), ['information_schema', 'mysql', 'performance_schema', 'sys'], true)) {
                 continue;
             }
             $out[] = ['name' => $name];
@@ -219,13 +219,16 @@ final class MysqlDriver implements DatabaseDriverInterface
         foreach ($this->assocRows($stmt) as $row) {
             $out[] = ['type' => 'FOREIGN KEY', 'name' => $row['constraint_name'] !== null ? (string) $row['constraint_name'] : null, 'columns' => (string) $row['columns'], 'referenced_table' => $row['referenced_table_name'], 'referenced_columns' => $row['referenced_columns']];
         }
-        $ukSql = 'SELECT DISTINCT index_name FROM information_schema.statistics
+        $ukSql = 'SELECT index_name,
+                         GROUP_CONCAT(column_name ORDER BY seq_in_index) AS columns
+                  FROM information_schema.statistics
                   WHERE table_schema = ? AND table_name = ? AND non_unique = 0 AND index_name <> \'PRIMARY\'
+                  GROUP BY index_name
                   ORDER BY index_name';
         $stmt = $pdo->prepare($ukSql);
         $stmt->execute([$database, $table]);
-        foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $indexName) {
-            $out[] = ['type' => 'UNIQUE', 'name' => (string) $indexName, 'columns' => null];
+        foreach ($this->assocRows($stmt) as $row) {
+            $out[] = ['type' => 'UNIQUE', 'name' => (string) $row['index_name'], 'columns' => $row['columns'] !== null ? (string) $row['columns'] : null];
         }
         return $out;
     }

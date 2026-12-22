@@ -23,6 +23,12 @@ final class QueryClassifier
         'call', 'grant', 'set', 'use', 'lock', 'transaction', 'other',
     ];
 
+    /** Modifier keywords allowed between EXPLAIN and the explained statement. */
+    private const EXPLAIN_MODIFIERS = [
+        'ANALYZE', 'EXTENDED', 'PARTITIONS', 'FORMAT', 'TRADITIONAL',
+        'JSON', 'TREE', 'QUERY', 'PLAN', 'VERBOSE', 'FOR', 'CONNECTION',
+    ];
+
     /**
      * @return array{kind: string, statement: string}
      *
@@ -35,7 +41,10 @@ final class QueryClassifier
             throw new DatabaseException('An SQL statement is required.');
         }
         $this->assertSingleStatement($trimmed);
-        return ['kind' => $this->kindOf($trimmed), 'statement' => $this->normalize($trimmed)];
+        if ($this->containsIntoOutfile($trimmed)) {
+            throw new DatabaseException('SELECT ... INTO OUTFILE/DUMPFILE is not permitted.');
+        }
+        return ['kind' => $this->kindOf($trimmed), 'statement' => $trimmed];
     }
 
     /**
@@ -89,7 +98,11 @@ final class QueryClassifier
             }
             if ($inBacktick) {
                 if ($ch === '`') {
-                    $inBacktick = false;
+                    if ($next === '`') {
+                        $i++; // doubled backtick inside a quoted identifier.
+                    } else {
+                        $inBacktick = false;
+                    }
                 }
                 continue;
             }
@@ -132,23 +145,27 @@ final class QueryClassifier
         }
     }
 
-    private function kindOf(string $sql): string
+    private function kindOf(string $sql, int $guard = 0): string
     {
+        if ($guard > 3) {
+            return 'other';
+        }
         $stmt = $this->stripLeadingComments($sql);
         if (!preg_match('/^([A-Za-z_]+)/', $stmt, $m)) {
             return 'other';
         }
         switch (strtoupper($m[1])) {
             case 'SELECT':
-            case 'WITH':
                 return 'select';
+            case 'WITH':
+                return $this->kindOfWith($stmt);
             case 'SHOW':
                 return 'show';
             case 'DESCRIBE':
             case 'DESC':
                 return 'describe';
             case 'EXPLAIN':
-                return 'explain';
+                return $this->kindOfExplain($stmt, $guard);
             case 'INSERT':
                 return 'insert';
             case 'UPDATE':
@@ -186,6 +203,174 @@ final class QueryClassifier
         }
     }
 
+    /**
+     * A CTE (WITH ...) is classified by its main statement, not blindly as SELECT:
+     * data-modifying CTEs / WITH ... DELETE/UPDATE/INSERT must not take the read path.
+     */
+    private function kindOfWith(string $stmt): string
+    {
+        $tokens = $this->tokens($stmt);
+        for ($i = 1; $i < count($tokens); $i++) {
+            $token = $tokens[$i];
+            if ($token['depth'] !== 0) {
+                continue;
+            }
+            $word = $token['word'];
+            if ($word === 'SELECT') {
+                return 'select';
+            }
+            if (in_array($word, ['INSERT', 'UPDATE', 'DELETE', 'REPLACE'], true)) {
+                return strtolower($word);
+            }
+        }
+        return 'other';
+    }
+
+    /**
+     * EXPLAIN is read-only only when it explains a read statement. EXPLAIN ANALYZE
+     * (or EXPLAIN of a DML statement) inherits the inner statement's kind so it
+     * cannot bypass write/destructive capability checks.
+     */
+    private function kindOfExplain(string $stmt, int $guard): string
+    {
+        $tokens = $this->tokens($stmt);
+        for ($i = 1; $i < count($tokens); $i++) {
+            $token = $tokens[$i];
+            if ($token['depth'] !== 0) {
+                continue;
+            }
+            if (in_array($token['word'], self::EXPLAIN_MODIFIERS, true)) {
+                continue;
+            }
+            $innerKind = $this->kindOf(substr($stmt, $token['offset']), $guard + 1);
+            return in_array($innerKind, ['select', 'show', 'describe'], true) ? 'explain' : $innerKind;
+        }
+        return 'other';
+    }
+
+    private function containsIntoOutfile(string $sql): bool
+    {
+        $tokens = $this->tokens($sql);
+        $count = count($tokens);
+        for ($i = 0; $i < $count - 1; $i++) {
+            if ($tokens[$i]['word'] !== 'INTO') {
+                continue;
+            }
+            $next = $tokens[$i + 1]['word'];
+            if ($next === 'OUTFILE' || $next === 'DUMPFILE') {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Lexical word tokens outside quotes/comments, with their nesting depth and byte offset.
+     *
+     * @return list<array{word: string, offset: int, depth: int}>
+     */
+    private function tokens(string $sql): array
+    {
+        $tokens = [];
+        $depth = 0;
+        $inSingle = $inDouble = $inBacktick = $inLine = $inBlock = false;
+        $length = strlen($sql);
+        for ($i = 0; $i < $length; $i++) {
+            $ch = $sql[$i];
+            $next = $i + 1 < $length ? $sql[$i + 1] : '';
+            if ($inLine) {
+                if ($ch === "\n") {
+                    $inLine = false;
+                }
+                continue;
+            }
+            if ($inBlock) {
+                if ($ch === '*' && $next === '/') {
+                    $inBlock = false;
+                    $i++;
+                }
+                continue;
+            }
+            if ($inSingle) {
+                if ($ch === '\\' && $next !== '') {
+                    $i++;
+                } elseif ($ch === "'") {
+                    if ($next === "'") {
+                        $i++;
+                    } else {
+                        $inSingle = false;
+                    }
+                }
+                continue;
+            }
+            if ($inDouble) {
+                if ($ch === '\\' && $next !== '') {
+                    $i++;
+                } elseif ($ch === '"') {
+                    if ($next === '"') {
+                        $i++;
+                    } else {
+                        $inDouble = false;
+                    }
+                }
+                continue;
+            }
+            if ($inBacktick) {
+                if ($ch === '`') {
+                    if ($next === '`') {
+                        $i++;
+                    } else {
+                        $inBacktick = false;
+                    }
+                }
+                continue;
+            }
+            if ($ch === '#' || ($ch === '-' && $next === '-')) {
+                $inLine = true;
+                continue;
+            }
+            if ($ch === '/' && $next === '*') {
+                $inBlock = true;
+                $i++;
+                continue;
+            }
+            if ($ch === "'") {
+                $inSingle = true;
+                continue;
+            }
+            if ($ch === '"') {
+                $inDouble = true;
+                continue;
+            }
+            if ($ch === '`') {
+                $inBacktick = true;
+                continue;
+            }
+            if ($ch === '(') {
+                $depth++;
+                continue;
+            }
+            if ($ch === ')') {
+                $depth--;
+                continue;
+            }
+            if (ctype_alpha($ch) || $ch === '_') {
+                $start = $i;
+                $i++;
+                while ($i < $length && (ctype_alnum($sql[$i]) || $sql[$i] === '_' || $sql[$i] === '$')) {
+                    $i++;
+                }
+                $tokens[] = [
+                    'word' => strtoupper(substr($sql, $start, $i - $start)),
+                    'offset' => $start,
+                    'depth' => $depth,
+                ];
+                $i--;
+            }
+        }
+        return $tokens;
+    }
+
     private function stripLeadingComments(string $sql): string
     {
         $s = $sql;
@@ -209,13 +394,6 @@ final class QueryClassifier
             }
             return $s;
         }
-    }
-
-    /** Normalize: collapse inner whitespace for a stable display/summary form. */
-    private function normalize(string $sql): string
-    {
-        $out = preg_replace('/\s+/', ' ', trim($sql));
-        return $out === '' ? '' : $out;
     }
 
     /**

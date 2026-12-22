@@ -163,7 +163,8 @@ final class ServerInfoProvider
     public function databaseInfo(): array
     {
         $moduleOn = $this->config->get('modules.database', false) === true
-            && $this->config->get('database.enabled', false) === true;
+            && $this->config->get('database.enabled', false) === true
+            && $this->config->get('permissions.database.enabled', true) === true;
         $entries = [];
         try {
             $names = $this->db->connectionNames();

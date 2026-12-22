@@ -42,7 +42,9 @@ final class ConnectionFactory
     public function resolve(string $name): array
     {
         $connections = $this->config->get('database.connections', []);
-        if ($name === '' || $name === 'default') {
+        // "default" is a convenience alias only when no connection is literally
+        // named "default"; otherwise the configured connection wins.
+        if ($name === '' || ($name === 'default' && !is_array($connections['default'] ?? null))) {
             $name = $this->defaultName();
         }
         if (!is_array($connections[$name] ?? null)) {

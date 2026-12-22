@@ -113,7 +113,7 @@ final class SqlBuilder
                     $item = [trim($item)];
                 }
             }
-            if (!is_array($item) || count($item) < 1 || count($item) > 2) {
+            if (!is_array($item) || !array_is_list($item) || count($item) < 1 || count($item) > 2) {
                 throw new DatabaseException('order_by entries must be a column name or [column, "ASC"|"DESC"].');
             }
             $col = (string) $item[0];
@@ -137,14 +137,22 @@ final class SqlBuilder
         }
         $items = is_array($columns) ? $columns : [$columns];
         $out = [];
+        $sawWildcard = false;
         foreach ($items as $col) {
             if (!is_string($col) || $col === '') {
                 throw new DatabaseException('columns must contain non-empty strings.');
             }
             if ($col === '*') {
-                return '*';
+                $sawWildcard = true;
+                continue;
             }
             $out[] = $col;
+        }
+        if ($sawWildcard) {
+            if ($out !== []) {
+                throw new DatabaseException('"*" must be the only column when selecting all columns.');
+            }
+            return '*';
         }
         $quoted = [];
         foreach ($out as $col) {
@@ -167,8 +175,11 @@ final class SqlBuilder
         if (is_string($value) && strlen($value) > 8192) {
             throw new DatabaseException(sprintf('Filter value for %s exceeds 8192 bytes.', $label));
         }
-        if (is_resource($value)) {
+        if (is_resource($value) || is_object($value)) {
             throw new DatabaseException(sprintf('Filter value for %s is not a valid scalar.', $label));
+        }
+        if (is_float($value) && (is_nan($value) || is_infinite($value))) {
+            throw new DatabaseException(sprintf('Filter value for %s must be a finite number.', $label));
         }
         return $value;
     }

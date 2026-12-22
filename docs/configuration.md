@@ -233,7 +233,7 @@ Limits are per token id, not per IP. Every authenticated `/mcp` request counts, 
 
 | Key | Type | Default | Constraints / notes |
 |---|---|---|---|
-| `modules.database` | boolean | `false` | Registers the database module (30 `db_*` tools and the `db_*` scopes). Requires `database.enabled=true` for the module to be usable; when `false`, no database tools are registered and no PDO connection is ever opened. |
+| `modules.database` | boolean | `false` | Registers the database module (30 `db_*` tools and the `db_*` scopes). Requires `database.enabled=true` and `permissions.database.enabled=true` for the module to be usable; when `false`, no database tools are registered and no PDO connection is ever opened. |
 | `modules.server_info` | boolean | `true` | Registers the 6 `server_*` diagnostics tools. Can be disabled independently of the database and filesystem modules. |
 
 Unknown keys in `modules` are preserved as free-form values for forward compatibility and currently have no effect.
@@ -244,7 +244,7 @@ Unknown keys in `modules` are preserved as free-form values for forward compatib
 |---|---|---|---|
 | `enabled` | boolean | `false` | Second switch for the database module (both `modules.database` and `database.enabled` must be `true`). |
 | `default_connection` | string | `"default"` | 1–64 bytes. When `connections` is non-empty, this name must exist in `connections`. |
-| `require_confirmation_for_destructive` | boolean | `true` | When `true` (recommended), write-class statements executed via `db_execute_query` (`INSERT`, `UPDATE`, `CREATE`, `ALTER`, `REPLACE`) also use the two-phase confirmation workflow. Destructive statements (`DELETE`, `TRUNCATE`, `DROP`, `GRANT`, unrecognized kinds) always require confirmation regardless of this key. |
+| `require_confirmation_for_destructive` | boolean | `true` | When `true` (recommended), write-class statements executed via `db_execute_query` (`INSERT`, `UPDATE`, `CREATE`, `ALTER`, `REPLACE`) also use the two-phase confirmation workflow. Destructive statements (`DELETE`, `TRUNCATE`, `DROP`, `GRANT`, `CALL`, `SET`, `USE`, `LOCK`, transaction control, unrecognized kinds) always require confirmation regardless of this key. |
 | `max_query_execution_time` | integer | `15` | 1–600 seconds. Per-query statement time cap, applied at connection open on MySQL/MariaDB (`MAX_EXECUTION_TIME` / `max_statement_time` session setting; ignored when the server build does not support it). SQLite has no per-query interrupt through PDO; use `limits`/`database.max_result_rows` and query design there. |
 | `max_result_rows` | integer | `500` | 1–100000. Default/maximum rows returned or exported per call. |
 | `max_result_bytes` | integer | `1048576` (1 MiB) | 1024–10485760. Cap on result payload size; results report `truncated: true` when hit. |
@@ -271,7 +271,7 @@ Each `database.connections.<name>` object supports:
 | `timeout_seconds` | integer | `0` | 0–600. Connection timeout; `0` uses the driver default (5 s). |
 | `permissions` | object | see notes | Per-connection capability grants: `connect`, `read`, `write`, `insert`, `update`, `delete`, `schema`, `drop`, `export`. All default to `true` except `drop` (default `false`). |
 
-No database tools are registered and no connection is attempted unless `modules.database=true` and `database.enabled=true`. `server_get_database_info` reports each configured connection as `status: "skipped"` when the database module is disabled.
+No database tools are registered and no connection is attempted unless `modules.database=true`, `database.enabled=true` and `permissions.database.enabled=true`. `server_get_database_info` reports each configured connection as `status: "skipped"` when the database module is disabled.
 
 ## Minimal configuration
 

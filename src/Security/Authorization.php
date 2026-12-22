@@ -105,7 +105,8 @@ final class Authorization
     {
         if ($module === 'database') {
             return $this->config->get('modules.database', false) === true
-                && $this->config->get('database.enabled', false) === true;
+                && $this->config->get('database.enabled', false) === true
+                && $this->config->get('permissions.database.enabled', true) === true;
         }
         if ($module === 'server_info') {
             return $this->config->get('modules.server_info', true) === true;

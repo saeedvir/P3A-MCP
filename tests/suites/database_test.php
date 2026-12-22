@@ -506,4 +506,206 @@ return [
         Assert::notContains('super-secret-pw', $record);
         $env->tool('db_cancel_operation', ['operation_id' => $del['operation_id']], $t);
     },
+
+    'sql_classifier_preserves_literals_handles_cte_explain_and_rejects_outfile' => static function (): void {
+        $classifier = new Assistant\Database\Query\QueryClassifier();
+
+        // Whitespace inside quoted literals must be preserved in the statement sent to PDO.
+        $select = $classifier->classify("SELECT 'a   b' AS s");
+        Assert::same('select', $select['kind']);
+        Assert::same("SELECT 'a   b' AS s", $select['statement']);
+
+        // CTEs inherit the kind of their main statement instead of always reading as select.
+        Assert::same('delete', $classifier->classify('WITH x AS (SELECT 1) DELETE FROM users WHERE id = 1')['kind']);
+        Assert::same('update', $classifier->classify('WITH x AS (SELECT 1) UPDATE users SET name = ?')['kind']);
+        Assert::same('insert', $classifier->classify('WITH x AS (SELECT 1) INSERT INTO users (id) VALUES (1)')['kind']);
+        Assert::same('select', $classifier->classify('WITH x AS (SELECT 1) SELECT * FROM x')['kind']);
+
+        // EXPLAIN is read-only only when it explains a read; EXPLAIN of DML is that DML kind.
+        Assert::same('explain', $classifier->classify('EXPLAIN SELECT * FROM users')['kind']);
+        Assert::same('explain', $classifier->classify('EXPLAIN ANALYZE SELECT * FROM users')['kind']);
+        Assert::same('delete', $classifier->classify('EXPLAIN DELETE FROM users')['kind']);
+        Assert::same('delete', $classifier->classify('EXPLAIN ANALYZE DELETE FROM users')['kind']);
+
+        // SELECT ... INTO OUTFILE/DUMPFILE is rejected outright.
+        try {
+            $classifier->classify("SELECT * FROM users INTO OUTFILE '/tmp/users.txt'");
+            throw new TestFailure('Expected INTO OUTFILE to be rejected');
+        } catch (DatabaseException $e) {
+            Assert::contains('OUTFILE', $e->getMessage());
+        }
+
+        // End-to-end literal preservation on the live SQLite driver.
+        $env = DbTestEnv::create();
+        DbTestEnv::fixture($env);
+        $q = $env->tool('db_execute_query', ['sql' => "SELECT 'a   b' AS s"], DbTestEnv::TOKEN_FULL);
+        Assert::same('a   b', $q['rows'][0]['s'], 'spaces inside a SQL string literal must survive classification');
+    },
+
+    'db_explain_query_only_accepts_select_and_execute_query_capabilities_match_kind' => static function (): void {
+        $env = DbTestEnv::create();
+        DbTestEnv::fixture($env);
+        $full = DbTestEnv::TOKEN_FULL;
+        $writer = DbTestEnv::TOKEN_WRITER;
+
+        foreach ([
+            'DELETE FROM users WHERE id = 1',
+            'UPDATE users SET name = x WHERE id = 1',
+            'WITH x AS (SELECT 1) DELETE FROM users WHERE id = 1',
+            'EXPLAIN DELETE FROM users',
+        ] as $bad) {
+            $msg = db_fail($env, $full, 'db_explain_query', ['sql' => $bad]);
+            Assert::contains('SELECT', $msg);
+        }
+
+        // db_write alone cannot run CREATE/ALTER through db_execute_query.
+        $msg = db_fail($env, $writer, 'db_execute_query', ['sql' => 'CREATE TABLE should_not_exist (id INTEGER)']);
+        Assert::contains('requires capability: db_schema', $msg);
+        $msg = db_fail($env, $writer, 'db_execute_query', ['sql' => 'ALTER TABLE users ADD COLUMN nope TEXT']);
+        Assert::contains('requires capability: db_schema', $msg);
+
+        // A data-modifying CTE is treated as DELETE, not as a read.
+        $msg = db_fail($env, $writer, 'db_execute_query', ['sql' => 'WITH x AS (SELECT 1) DELETE FROM users WHERE id = 1']);
+        Assert::contains('requires capability: db_delete', $msg);
+        Assert::same(3, db_count($env, $full, 'users'), 'rejected CTE delete changed nothing');
+
+        $preview = $env->tool('db_execute_query', ['sql' => 'WITH x AS (SELECT 1) DELETE FROM users WHERE id = 1'], $full);
+        Assert::same(true, $preview['confirmation_required']);
+        Assert::same('delete', $preview['preview']['kind']);
+        $env->tool('db_cancel_operation', ['operation_id' => $preview['operation_id']], $full);
+        Assert::same(3, db_count($env, $full, 'users'));
+
+        // Statement control kinds such as USE/LOCK preview instead of running inline.
+        $use = $env->tool('db_execute_query', ['sql' => 'USE main'], $full);
+        Assert::same(true, $use['confirmation_required']);
+        $env->tool('db_cancel_operation', ['operation_id' => $use['operation_id']], $full);
+
+        // Confirmation revalidation maps execute_sql_create/alter to the schema capability.
+        $manager = $env->service('db.manager');
+        $op = ['action' => 'execute_sql_create', 'connection' => 'test'];
+        try {
+            $manager->revalidateOperation($op, ['db_write']);
+            throw new TestFailure('execute_sql_create should require db_schema');
+        } catch (AuthorizationException $e) {
+            Assert::contains('requires capability: db_schema', $e->getMessage());
+        }
+        $manager->revalidateOperation($op, ['db_schema']);
+    },
+
+    'like_search_escapes_wildcards_and_column_list_validation_is_strict' => static function (): void {
+        $env = DbTestEnv::create();
+        DbTestEnv::fixture($env);
+        $t = DbTestEnv::TOKEN_FULL;
+
+        $env->tool('db_insert_record', [
+            'table' => 'users',
+            'values' => ['id' => 10, 'name' => '100%_done', 'age' => 20],
+        ], $t);
+
+        foreach (['%', '_'] as $term) {
+            $found = $env->tool('db_search_records', ['table' => 'users', 'term' => $term], $t);
+            Assert::same(['100%_done'], array_map(static fn (array $r): string => (string) $r['name'], $found['rows']), 'literal wildcard must not match all rows for term: ' . $term);
+        }
+
+        $msg = db_fail($env, $t, 'db_get_records', ['table' => 'users', 'columns' => ['*', 'id']]);
+        Assert::contains('"*"', $msg);
+        $wildcard = $env->tool('db_get_records', ['table' => 'users', 'columns' => ['*'], 'limit' => 1], $t);
+        Assert::true(isset($wildcard['rows'][0]['age']), '"*" alone selects all columns');
+
+        try {
+            Assistant\Database\Query\SqlBuilder::where(['id' => new stdClass()], static fn (string $id): string => '"' . $id . '"');
+            throw new TestFailure('Expected an object filter value to be rejected');
+        } catch (DatabaseException $e) {
+            Assert::contains('not a valid scalar', $e->getMessage());
+        }
+    },
+
+    'database_argument_is_ignored_on_sqlite_and_permissions_enabled_gate_hides_module' => static function (): void {
+        $env = DbTestEnv::create();
+        DbTestEnv::fixture($env);
+        $t = DbTestEnv::TOKEN_FULL;
+
+        $rows = $env->tool('db_get_records', ['database' => 'any_schema_name', 'table' => 'users', 'limit' => 1], $t);
+        Assert::count(1, $rows['rows'], 'SQLite ignores the optional database argument');
+
+        $off = DbTestEnv::create(['permissions' => ['database' => ['enabled' => false]]]);
+        $names = db_tool_names($off, $t);
+        foreach ($names as $name) {
+            Assert::false(str_starts_with($name, 'db_'), 'database tools hidden when permissions.database.enabled=false: ' . $name);
+        }
+        $msg = db_fail($off, $t, 'db_get_records', ['table' => 'users']);
+        Assert::contains('Unknown tool', $msg);
+        $info = $off->tool('server_get_database_info', [], $t);
+        Assert::same(false, $info['module_enabled']);
+    },
+
+    'query_executor_strips_trailing_semicolon_for_limit_and_enforces_byte_cap' => static function (): void {
+        $env = DbTestEnv::create();
+        DbTestEnv::fixture($env);
+        $t = DbTestEnv::TOKEN_FULL;
+
+        $semi = $env->tool('db_execute_query', ['sql' => 'SELECT id FROM users ORDER BY id;', 'limit' => 2], $t);
+        Assert::same(2, count($semi['rows']), 'LIMIT is appended after stripping a trailing semicolon');
+        $comment = $env->tool('db_execute_query', ['sql' => 'SELECT id FROM users ORDER BY id -- trailing comment', 'limit' => 2], $t);
+        Assert::same(2, count($comment['rows']), 'LIMIT is placed on a new line so a line comment cannot swallow it');
+
+        $small = DbTestEnv::create(['database' => ['max_result_bytes' => 1024]]);
+        DbTestEnv::fixture($small);
+        $result = $small->tool('db_execute_query', [
+            'sql' => 'SELECT ? AS big',
+            'params' => [str_repeat('x', 4000)],
+        ], $t);
+        Assert::same([], $result['rows'], 'a single row that alone exceeds max_result_bytes is omitted');
+        Assert::same(true, $result['truncated']);
+    },
+
+    'exports_use_unique_names_complete_sql_transactions_and_enforce_database_byte_cap' => static function (): void {
+        $env = DbTestEnv::create();
+        DbTestEnv::fixture($env);
+        $t = DbTestEnv::TOKEN_FULL;
+        $dir = (string) $env->config->get('database.export_directory');
+
+        $a = $env->tool('db_export_table', ['table' => 'users', 'format' => 'csv'], $t);
+        $b = $env->tool('db_export_table', ['table' => 'users', 'format' => 'csv'], $t);
+        Assert::true($a['file'] !== $b['file'], 'same-second exports get distinct filenames');
+        Assert::true(is_file($dir . '/' . $a['file']) && is_file($dir . '/' . $b['file']));
+
+        $sql = $env->tool('db_export_table', ['table' => 'users', 'format' => 'sql'], $t);
+        $sqlContent = (string) file_get_contents($dir . '/' . $sql['file']);
+        Assert::contains("BEGIN;\n", $sqlContent);
+        Assert::true(str_ends_with(trim($sqlContent), 'COMMIT;'), 'SQL export closes its transaction');
+
+        $cap = DbTestEnv::create(['database' => ['max_export_size' => 1500]]);
+        DbTestEnv::fixture($cap);
+        foreach (['big_a', 'big_z'] as $table) {
+            $cap->tool('db_create_table', [
+                'table' => $table,
+                'columns' => [
+                    ['name' => 'id', 'type' => 'INTEGER', 'nullable' => false, 'primary_key' => true],
+                    ['name' => 'name', 'type' => 'TEXT'],
+                ],
+            ], $t);
+            $cap->tool('db_insert_record', [
+                'table' => $table,
+                'values' => ['id' => 1, 'name' => str_repeat('x', 1200)],
+            ], $t);
+        }
+        $before = $cap->tool('db_get_export_status', [], $t);
+        $msg = db_fail($cap, $t, 'db_export_database', ['format' => 'csv']);
+        Assert::contains('limit', strtolower($msg));
+        Assert::same((int) $before['total'], (int) $cap->tool('db_get_export_status', [], $t)['total'], 'whole-database cap cleans up all partial files');
+    },
+
+    'connection_factory_prefers_literal_default_named_connection' => static function (): void {
+        $env = DbTestEnv::create(['database' => ['connections' => [
+            'default' => [
+                'driver' => 'sqlite',
+                'database' => 'C:/nonexistent/default-named.sqlite',
+            ],
+        ]]]);
+        $factory = $env->service('db.factory');
+        Assert::same('C:/nonexistent/default-named.sqlite', $factory->resolve('default')['database']);
+        $testPath = (string) $env->config->get('database.connections.test.database');
+        Assert::same($testPath, $factory->resolve('')['database'], 'omitted connection still resolves to default_connection');
+    },
 ];

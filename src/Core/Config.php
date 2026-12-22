@@ -416,11 +416,6 @@ final class Config
             'health_endpoint' => $healthEndpoint,
         ];
 
-        $modules = $raw['modules'] ?? [];
-        if (!is_array($modules)) {
-            throw new ConfigException('modules must be a JSON object.');
-        }
-
         return [
             'app' => $appOut,
             'mcp' => $mcpOut,

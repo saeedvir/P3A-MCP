@@ -6,7 +6,7 @@ It is designed for Linux shared hosting: plain PHP files, no Composer install, n
 
 - **67 MCP tools** across three independently switchable modules:
   - 31 filesystem tools (discovery, reading, searching, editing, directories, permissions, ZIP archives).
-  - 30 database tools (discovery/schema inspection, record queries, mutations, bounded CSV/SQL exports) registered only when `modules.database=true` and `database.enabled=true` (disabled by default).
+  - 30 database tools (discovery/schema inspection, record queries, mutations, bounded CSV/SQL exports) registered only when `modules.database=true`, `database.enabled=true` and `permissions.database.enabled=true` (disabled by default).
   - 6 server diagnostics tools (`server_*`), native PHP only, read-only, registered unless `modules.server_info=false`.
 - **Two-phase human confirmation** for every destructive database operation (filtered delete, truncate, drop, destructive DDL and destructive/write-class `db_execute_query` statements): frozen preview, single-use HMAC-signed challenge, TTL, token binding and permission re-validation at execution time.
 - **Dual-era MCP protocol** on one `POST /mcp` endpoint:
@@ -57,7 +57,7 @@ Edit `.assistant-config`:
 - Set `workspace.root` to an **existing absolute directory** outside the web root (for example `/home/USERNAME/private/assistant-workspace`). The example uses a placeholder and is intentionally not usable until edited.
 - Keep `security.require_https` as `true` in production.
 - The example starts least-privilege: one token with `read` + `write` scopes, `permissions.delete=false`, `permissions.archive=false`, `modules.database=false` (with `database.enabled=false`), `modules.server_info=true`, `permissions.database.drop=false`, `permissions.server_info.php_ini_file_read=false` and `permissions.server_info.hostname=false`.
-- To enable database access, set `modules.database=true` and `database.enabled=true`, define least-privilege `database.connections.<name>` entries (using `${ENV:...}` for credentials), set `database.secret` to a long random value, and grant the required `db_*` scopes to a dedicated token. Start with a `readonly` connection and `db_read` only.
+- To enable database access, set `modules.database=true` and `database.enabled=true` (keep `permissions.database.enabled=true`, its default), define least-privilege `database.connections.<name>` entries (using `${ENV:...}` for credentials), set `database.secret` to a long random value, and grant the required `db_*` scopes to a dedicated token. Start with a `readonly` connection and `db_read` only.
 
 Configuration is strict JSON (no comments, no trailing commas). Strings may reference environment variables with `${ENV:NAME}`.
 
@@ -171,7 +171,7 @@ Tools are registered by group and sorted deterministically by name. Each tool de
 
 ### Database (scopes: `db_read`, `db_write`, `db_delete`, `db_schema`, `db_export`, `db_drop`) — 30 tools
 
-Registered only when `modules.database=true` and `database.enabled=true` and only against allowlisted `database.connections` entries (default driver set: `mysql`, `maria`, `sqlite`). All agent-facing arguments are validation/schema-level only: SQL text is rejected in structure tools, values are bound, and destructive operations require two-phase confirmation.
+Registered only when `modules.database=true`, `database.enabled=true` and `permissions.database.enabled=true` and only against allowlisted `database.connections` entries (default driver set: `mysql`, `maria`, `sqlite`). All agent-facing arguments are validation/schema-level only: SQL text is rejected in structure tools, values are bound, and destructive operations require two-phase confirmation.
 
 - **Discovery / schema inspection (`db_read`) — 13:** `db_list_connections`, `db_test_connection`, `db_get_server_info`, `db_list_databases`, `db_list_tables`, `db_list_views`, `db_describe_table`, `db_get_columns`, `db_get_indexes`, `db_get_foreign_keys`, `db_get_constraints`, `db_get_table_status`, `db_get_table_relationships`.
 - **Query / record reads (`db_read`) — 5:** `db_execute_query` (single statement; `SELECT`/`SHOW`/`DESCRIBE`/`EXPLAIN` run directly), `db_get_records`, `db_count_records`, `db_search_records`, `db_explain_query`.

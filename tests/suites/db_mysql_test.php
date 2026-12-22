@@ -6,8 +6,8 @@ declare(strict_types=1);
  * MySQL integration suite: exercises the MysqlDriver / MysqlConnection path against
  * the local development server (127.0.0.1:3306, root / empty password, as provided
  * by the local Laragon installation). All data lives in the scratch database
- * "assistant_mcp_test", which is dropped and rebuilt for every test environment;
- * no other database on the server is ever touched.
+ * "assistant_mcp_test" (plus temporary scratch databases created and dropped by
+ * the schema-qualification test); no pre-existing database on the server is touched.
  *
  * If the server is not running, the suite fails with a clear instruction instead
  * of silently skipping: the core database suite (SQLite) remains fully hermetic.
@@ -346,12 +346,64 @@ return [
         $content = (string) file_get_contents($dir . '/' . $csv['file']);
         Assert::contains('alice', $content);
 
+        $csvAgain = $env->tool('db_export_table', ['connection' => 'mysql', 'table' => 'users', 'format' => 'csv'], $t);
+        Assert::true($csvAgain['file'] !== $csv['file'], 'same-second MySQL exports get unique filenames');
+
         $sql = $env->tool('db_export_table', ['connection' => 'mysql', 'table' => 'users', 'format' => 'sql'], $t);
         $sqlContent = (string) file_get_contents($dir . '/' . $sql['file']);
         Assert::contains('CREATE TABLE', $sqlContent);
         Assert::contains('INSERT INTO', $sqlContent);
+        Assert::contains("BEGIN;\n", $sqlContent);
+        Assert::true(str_ends_with(trim($sqlContent), 'COMMIT;'), 'MySQL SQL export closes its transaction');
 
         $dbExport = $env->tool('db_export_database', ['connection' => 'mysql', 'format' => 'csv'], $t);
         Assert::same(3, (int) $dbExport['tables'], 'all fixture tables exported');
+    },
+
+    'mysql_search_escapes_wildcards_schema_argument_qualifies_and_sys_prefix_is_not_hidden' => static function (): void {
+        $env = mysql_env();
+        $admin = mysql_fixture($env);
+        $t = DbTestEnv::TOKEN_FULL;
+        $probeDb = 'sys_assistant_mcp_probe';
+        $admin->exec('DROP DATABASE IF EXISTS ' . $probeDb);
+        $admin->exec('CREATE DATABASE ' . $probeDb);
+        $admin->exec('CREATE TABLE ' . $probeDb . '.alt_users (id INT PRIMARY KEY, name VARCHAR(64) NOT NULL)');
+        $admin->exec("INSERT INTO " . $probeDb . ".alt_users (id, name) VALUES (1, 'zeta')");
+        try {
+            // LIKE wildcards are literal, escaped with a portable ESCAPE clause.
+            $env->tool('db_insert_record', [
+                'connection' => 'mysql',
+                'table' => 'users',
+                'values' => ['name' => '100%_done', 'age' => 20],
+            ], $t);
+            foreach (['%', '_'] as $term) {
+                $found = $env->tool('db_search_records', [
+                    'connection' => 'mysql',
+                    'table' => 'users',
+                    'term' => $term,
+                ], $t);
+                Assert::same(
+                    ['100%_done'],
+                    array_map(static fn (array $r): string => (string) $r['name'], $found['rows']),
+                    'MySQL LIKE must treat escaped wildcard literally for term: ' . $term
+                );
+            }
+
+            // A database named like a system schema is still listed (exact-match filter only).
+            $dbs = $env->tool('db_list_databases', ['connection' => 'mysql'], $t);
+            $names = array_map(static fn (array $d): string => (string) $d['name'], $dbs['databases']);
+            Assert::true(in_array($probeDb, $names, true), 'user database with sys prefix must stay visible');
+            Assert::true(!in_array('sys', $names, true), 'real sys system database stays hidden');
+
+            // The database argument qualifies the table on MySQL instead of being ignored.
+            $rows = $env->tool('db_get_records', [
+                'connection' => 'mysql',
+                'database' => $probeDb,
+                'table' => 'alt_users',
+            ], $t);
+            Assert::same(['zeta'], array_map(static fn (array $r): string => (string) $r['name'], $rows['rows']));
+        } finally {
+            $admin->exec('DROP DATABASE IF EXISTS ' . $probeDb);
+        }
     },
 ];
