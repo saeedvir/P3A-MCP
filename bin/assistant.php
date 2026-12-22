@@ -75,10 +75,13 @@ Commands:
   token:generate [--scopes=read,write,delete,archive] [--id=<id>] [--json]
       Generate a strong bearer token. Prints the plaintext token once (it is never stored)
       plus the token_sha256 entry to place in auth.tokens in .assistant-config.
+      Available scopes: read, write, delete, archive, db_read, db_write, db_delete,
+      db_schema, db_export, db_drop, server_info.
 
   doctor [--config=<path>] [--json]
       Check PHP version, required extensions, configuration, workspace and storage
-      writability, token setup and security settings. Exits non-zero on failure.
+      writability, token setup, security settings and enabled modules (database,
+      server_info). Exits non-zero on failure.
 
   tools:list [--config=<path>] [--json]
       List registered MCP tools with their required permission scopes.
@@ -105,7 +108,7 @@ function cmdTokenGenerate(array $options): int
     }
 
     $scopesRaw = is_string($options['scopes'] ?? null) ? $options['scopes'] : 'read,write,delete,archive';
-    $validScopes = ['read', 'write', 'delete', 'archive'];
+    $validScopes = ['read', 'write', 'delete', 'archive', 'db_read', 'db_write', 'db_delete', 'db_schema', 'db_export', 'db_drop', 'server_info'];
     $scopes = [];
     foreach (explode(',', $scopesRaw) as $scope) {
         $scope = trim($scope);
@@ -204,6 +207,98 @@ function cmdDoctor(array $options, string $projectRoot): int
         }
         $add('permissions', true, $permText, 'info');
 
+        $modules = (array) $config->get('modules', []);
+        $serverInfoPerms = (array) ($perms['server_info'] ?? []);
+        $serverInfoOn = ($modules['server_info'] ?? true) === true;
+        $add(
+            'module.server_info',
+            true,
+            $serverInfoOn
+                ? 'enabled (permissions.server_info.enabled=' . (($serverInfoPerms['enabled'] ?? true) === true ? 'on' : 'off')
+                    . ', php_ini_file_read=' . (($serverInfoPerms['php_ini_file_read'] ?? false) === true ? 'on' : 'off') . ')'
+                : 'disabled (modules.server_info=false)',
+            'info'
+        );
+
+        $dbModuleOn = ($modules['database'] ?? false) === true;
+        $dbEnabled = $config->get('database.enabled', false) === true;
+        $dbOn = $dbModuleOn && $dbEnabled;
+        $dbPerms = (array) ($perms['database'] ?? []);
+        if ($dbOn) {
+            $connections = (array) $config->get('database.connections', []);
+            $pdoDrivers = class_exists(\PDO::class) ? \PDO::getAvailableDrivers() : [];
+            $missing = [];
+            $enabled = 0;
+            $readonly = 0;
+            foreach ($connections as $name => $conn) {
+                if (($conn['enabled'] ?? true) !== true) {
+                    continue;
+                }
+                $enabled++;
+                if (($conn['readonly'] ?? false) === true) {
+                    $readonly++;
+                }
+                $driver = (string) ($conn['driver'] ?? '');
+                $pdoDriver = in_array($driver, ['mysql', 'maria'], true) ? 'mysql' : ($driver === 'sqlite' ? 'sqlite' : $driver);
+                if (!in_array($pdoDriver, $pdoDrivers, true)) {
+                    $missing[] = 'pdo_' . $pdoDriver . ' (connection ' . $name . ')';
+                }
+            }
+            if ($enabled === 0) {
+                $add('database.connections', false, 'Database module is enabled but no connection is enabled.');
+            } else {
+                $add(
+                    'database.connections',
+                    $missing === [],
+                    $missing === []
+                        ? $enabled . ' enabled connection(s) (' . $readonly . ' readonly) of ' . count($connections) . ' configured; default: ' . $config->get('database.default_connection')
+                        : 'Missing PDO driver(s): ' . implode(', ', array_unique($missing))
+                );
+            }
+
+            $exportDir = (string) $config->get('database.export_directory');
+            $exportOk = is_dir($exportDir) ? is_writable($exportDir) : (is_dir(dirname($exportDir)) && is_writable(dirname($exportDir)));
+            $add(
+                'database.export_directory',
+                $exportOk,
+                $exportOk ? 'Export directory is writable/creatable: ' . $exportDir : 'Export directory is not writable and cannot be created: ' . $exportDir
+            );
+
+            $secret = (string) $config->get('database.secret');
+            $add(
+                'database.secret',
+                $secret !== '',
+                $secret !== ''
+                    ? 'database.secret is configured for confirmation HMAC signing'
+                    : 'database.secret is empty; confirmation HMAC keys fall back to a key derived from token hashes and the cache directory',
+                'recommended'
+            );
+
+            $add(
+                'database.confirmations',
+                true,
+                'Two-phase confirmation TTL ' . (int) $config->get('database.confirmation_ttl_seconds') . 's; pending records live under storage.cache_directory/dbconfirmations',
+                'info'
+            );
+            $permText = 'readonly=' . (($dbPerms['readonly'] ?? false) === true ? 'on' : 'off');
+            foreach (['read', 'write', 'delete', 'schema', 'drop', 'export'] as $cap) {
+                $permText .= ', ' . $cap . '=' . (($dbPerms[$cap] ?? false) === true ? 'on' : 'off');
+            }
+            $add(
+                'database.permissions',
+                true,
+                $permText . ', require_confirmation_for_destructive=' . ($config->get('database.require_confirmation_for_destructive', true) === true ? 'on' : 'off'),
+                'info'
+            );
+        } else {
+            $add(
+                'module.database',
+                true,
+                'disabled (modules.database=' . ($dbModuleOn ? 'true' : 'false') . ', database.enabled=' . ($dbEnabled ? 'true' : 'false') . ')',
+                'info'
+            );
+        }
+
         // Warn when a permission is enabled but no token can ever satisfy it:
         // such tools stay hidden for every token (effective scopes = token scopes ∩ permissions).
         $granted = [];
@@ -212,18 +307,26 @@ function cmdDoctor(array $options, string $projectRoot): int
                 $granted[$scope] = true;
             }
         }
-        $uncovered = [];
+        $coverage = [];
         foreach (['read', 'write', 'delete', 'archive'] as $scope) {
             if (($perms[$scope] ?? false) === true && empty($granted[$scope])) {
-                $uncovered[] = $scope;
+                $coverage[] = ['permissions.' . $scope, $scope];
             }
         }
-        if ($uncovered !== []) {
+        if ($dbOn) {
+            $dbCapMap = ['read' => 'db_read', 'write' => 'db_write', 'delete' => 'db_delete', 'schema' => 'db_schema', 'export' => 'db_export', 'drop' => 'db_drop'];
+            foreach ($dbCapMap as $perm => $scope) {
+                if (($dbPerms[$perm] ?? false) === true && empty($granted[$scope])) {
+                    $coverage[] = ['permissions.database.' . $perm, $scope];
+                }
+            }
+        }
+        if ($coverage !== []) {
             $details = [];
-            foreach ($uncovered as $scope) {
+            foreach ($coverage as [$source, $scope]) {
                 $details[] = sprintf(
-                    'permissions.%s is on but no token grants the "%s" scope, so tools requiring it stay hidden for every token',
-                    $scope,
+                    '%s is on but no token grants the "%s" scope, so tools requiring it stay hidden for every token',
+                    $source,
                     $scope
                 );
             }

@@ -13,6 +13,7 @@ final class AuditLogger
     private const SENSITIVE_KEYS = [
         'content', 'new_content', 'old_text', 'new_text', 'replacement', 'search', 'replace', 'data', 'text',
         'token', 'password', 'secret', 'authorization', 'source', 'body', 'patch',
+        'params', 'values', 'where', 'filters', 'sql', 'statement', 'challenge',
     ];
 
     public function __construct(private readonly Logger $logger)

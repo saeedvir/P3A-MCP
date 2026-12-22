@@ -291,6 +291,7 @@ final class StreamableHttpTransport
         $client = $this->validator->clientSummary($request);
         $context = [
             'token_id' => $token['id'],
+            'token_scopes' => $token['scopes'],
             'client' => $client,
             'client_info' => $this->extractClientInfo($meta),
             'request_id' => $traceId,
@@ -388,6 +389,7 @@ final class StreamableHttpTransport
 
         $context = [
             'token_id' => $token['id'],
+            'token_scopes' => $token['scopes'],
             'client' => $client,
             'client_info' => is_array($session['client_info'] ?? null) ? $session['client_info'] : [],
             'request_id' => $traceId,

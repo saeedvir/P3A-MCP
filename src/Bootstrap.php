@@ -8,6 +8,12 @@ use Assistant\App\Application;
 use Assistant\Archive\ZipManager;
 use Assistant\Core\Config;
 use Assistant\Core\Container;
+use Assistant\Database\Confirmation\ConfirmationManager;
+use Assistant\Database\ConnectionFactory;
+use Assistant\Database\DatabaseManager;
+use Assistant\Database\Export\DatabaseExporter;
+use Assistant\Database\Query\QueryExecutor;
+use Assistant\Database\Schema\SchemaInspector;
 use Assistant\Filesystem\DirectoryManager;
 use Assistant\Filesystem\FileManager;
 use Assistant\Filesystem\FileReader;
@@ -18,9 +24,11 @@ use Assistant\Logging\Logger;
 use Assistant\Mcp\McpServer;
 use Assistant\Mcp\StreamableHttpTransport;
 use Assistant\Mcp\Tool\ArchiveTools;
+use Assistant\Mcp\Tool\DatabaseTools;
 use Assistant\Mcp\Tool\EditTools;
 use Assistant\Mcp\Tool\FilesystemTools;
 use Assistant\Mcp\Tool\SearchTools;
+use Assistant\Mcp\Tool\ServerInfoTools;
 use Assistant\Mcp\Tool\ToolDispatcher;
 use Assistant\Mcp\Tool\ToolRegistry;
 use Assistant\Security\Authentication;
@@ -29,6 +37,11 @@ use Assistant\Security\PathGuard;
 use Assistant\Security\RateLimiter;
 use Assistant\Security\SecurityValidator;
 use Assistant\Security\SessionStore;
+use Assistant\Server\CapabilityDetector;
+use Assistant\Server\OperatingSystemDetector;
+use Assistant\Server\PhpConfigInspector;
+use Assistant\Server\ServerInfoProvider;
+use Assistant\Server\WebServerDetector;
 
 /**
  * Wires the dependency graph without any framework. Every service is created lazily.
@@ -102,7 +115,69 @@ final class Bootstrap
             (new EditTools($c->get('file_writer'), $c->get('file_manager'), $c->get('directory_manager'), $c->get('config')))->register($registry);
             (new SearchTools($c->get('file_searcher')))->register($registry);
             (new ArchiveTools($c->get('zip_manager')))->register($registry);
+
+            $config = $c->get('config');
+
+            // Database module: register its tools only when the module switch and
+            // the database.enabled gate are both on, so a disabled module exposes
+            // no tools and cannot be reached through any alternative endpoint.
+            if ($config->get('modules.database', false) === true && $config->get('database.enabled', false) === true) {
+                (new DatabaseTools(
+                    $c->get('db.manager'),
+                    $c->get('db.inspector'),
+                    $c->get('db.exporter'),
+                    $config,
+                    $c->get('audit'),
+                ))->register($registry);
+            }
+
+            // Server diagnostics module.
+            if ($config->get('modules.server_info', true) === true) {
+                (new ServerInfoTools(
+                    $c->get('server.providers'),
+                    $c->get('server.php_config'),
+                    $config,
+                ))->register($registry);
+            }
+
             return $registry;
+        });
+
+        // --- Database module services (lazy; only touched when the module is on) ---
+        $container->factory('db.factory', static fn (Container $c): ConnectionFactory => new ConnectionFactory($c->get('config')));
+        $container->factory('db.confirmations', static fn (Container $c): ConfirmationManager => new ConfirmationManager(
+            $c->get('config'),
+            $c->get('audit'),
+            (string) $c->get('config')->get('storage.cache_directory'),
+        ));
+        $container->factory('db.executor', static fn (Container $c): QueryExecutor => new QueryExecutor($c->get('config')));
+        $container->factory('db.manager', static fn (Container $c): DatabaseManager => new DatabaseManager(
+            $c->get('config'),
+            $c->get('db.factory'),
+            $c->get('db.executor'),
+            $c->get('db.confirmations'),
+            $c->get('security.authorization'),
+            $c->get('audit'),
+        ));
+        $container->factory('db.inspector', static fn (Container $c): SchemaInspector => new SchemaInspector($c->get('db.manager')));
+        $container->factory('db.exporter', static fn (Container $c): DatabaseExporter => new DatabaseExporter(
+            $c->get('config'),
+            $c->get('db.manager'),
+            $c->get('audit'),
+        ));
+
+        // --- Server diagnostics services ---
+        $container->factory('server.php_config', static fn (Container $c): PhpConfigInspector => new PhpConfigInspector($c->get('config')));
+        $container->factory('server.providers', static function (Container $c): ServerInfoProvider {
+            $config = $c->get('config');
+            return new ServerInfoProvider(
+                $config,
+                new OperatingSystemDetector(),
+                new WebServerDetector(),
+                new CapabilityDetector(),
+                $c->get('server.php_config'),
+                $c->get('db.manager'),
+            );
         });
 
         $container->factory('tool_dispatcher', static fn (Container $c): ToolDispatcher => new ToolDispatcher(

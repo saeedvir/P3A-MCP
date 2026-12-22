@@ -25,6 +25,7 @@ Interpolation happens before validation; numbers and booleans cannot be interpol
 | `workspace.root` | Directory containing the configuration file |
 | `storage.cache_directory` | Project root |
 | `logging.directory` | Project root |
+| `database.export_directory` | Project root |
 
 - Absolute paths are used as given (`/...`, `C:\...`, `\\server\share`).
 - `workspace.root` must exist, be a directory, be readable (and executable/searchable on Unix), and must not resolve to a filesystem root (`/` or `C:\`). Symlinks in the configured path are canonicalized with `realpath()`. The example's `/home/USERNAME/private/assistant-workspace` is intentionally invalid until replaced.
@@ -82,7 +83,7 @@ All keys are optional unless marked **required**. Defaults shown are what the se
 | `tokens` | array of token objects | — | **Required**, non-empty. |
 | `tokens[].id` | string | — | **Required**, `[A-Za-z0-9_-]{1,64}`, unique across tokens. Non-secret identifier used in audit/rate-limit/session ownership. |
 | `tokens[].token_sha256` | string | — | **Required**, 64 lowercase hex characters = `hash('sha256', '<plaintext token>')`. Use `php bin/assistant.php token:generate`. |
-| `tokens[].scopes` | array of strings | all four scopes | Non-empty subset of `read`, `write`, `delete`, `archive`. Duplicates are removed. |
+| `tokens[].scopes` | array of strings | `["read","write","delete","archive"]` (filesystem scopes only) | Non-empty subset of `read`, `write`, `delete`, `archive`, `db_read`, `db_write`, `db_delete`, `db_schema`, `db_export`, `db_drop`, `server_info`. Duplicates are removed. Database and diagnostics scopes must be granted explicitly and have no effect while their module is disabled. |
 | `enabled` | — | — | If present it must be `true`; `false` is rejected because bearer authentication is mandatory. |
 | `tokens[].token` | — | — | **Forbidden.** A plaintext `token` key in any token entry causes a configuration error. |
 
@@ -104,6 +105,35 @@ Each key is a boolean. `permissions.<scope>` is AND-ed with the token scopes: ev
 | `write` | boolean | `true` | Enables `write` scope when also present on the token. |
 | `delete` | boolean | `true` | Example config sets `false`. |
 | `archive` | boolean | `true` | Example config sets `false`. |
+| `database.*` | object | see below | Database module capability switches. All default to safe values and are AND-ed with token scopes and per-connection grants. |
+| `server_info.*` | object | see below | Server diagnostics capability switches. |
+
+#### `permissions.database`
+
+| Key | Type | Default | Constraints / notes |
+|---|---|---|---|
+| `readonly` | boolean | `false` | Global read-only override. When `true`, every `db_*` capability except `db_read` is disabled regardless of token scopes, even if the config also sets them `true`. |
+| `enabled` | boolean | `true` | Module-level switch inside the permission layer (the module also needs `modules.database=true` and `database.enabled=true`). |
+| `read` | boolean | `true` | Discovery, record reads, `db_execute_query` read statements. |
+| `write` | boolean | `true` | Inserts, updates and write SQL. |
+| `delete` | boolean | `true` | Filtered deletes, truncation and delete SQL (always confirmation-gated). |
+| `schema` | boolean | `true` | `db_create_table`, `db_alter_table`. |
+| `drop` | boolean | `false` | `db_drop_table` and drop SQL. Off by default. |
+| `export` | boolean | `true` | Table/database exports and export listing. |
+| `require_confirmation_for_destructive` | boolean | `true` | Kept for compatibility; destructive delete/truncate/drop operations always require two-phase confirmation. `database.require_confirmation_for_destructive` controls whether write-class statements (`INSERT`/`UPDATE`/`CREATE`/`ALTER`/`REPLACE`) are also confirmation-gated. |
+
+#### `permissions.server_info`
+
+| Key | Type | Default | Constraints / notes |
+|---|---|---|---|
+| `enabled` | boolean | `true` | Global diagnostics switch; also required for the `server_info` scope to be effective. |
+| `general` | boolean | `true` | `server_get_info`, `server_check_capabilities`. |
+| `web_server_info` | boolean | `true` | `server_get_web_server_info`. |
+| `php_info` | boolean | `true` | `server_get_php_info`. |
+| `php_config` | boolean | `true` | `server_get_php_config`. |
+| `php_ini_file_read` | boolean | `false` | Whether the raw loaded php.ini file may be returned (redacted) when the agent explicitly asks for it. |
+| `database_info` | boolean | `true` | `server_get_database_info`. |
+| `hostname` | boolean | `false` | When `false`, `server_get_info` reports `hostname: null` with a note instead of the server hostname. |
 
 ### `workspace` (**required**)
 
@@ -115,7 +145,7 @@ Each key is a boolean. `permissions.<scope>` is AND-ed with the token scopes: ev
 
 | Key | Type | Default | Constraints / notes |
 |---|---|---|---|
-| `cache_directory` | string | `"storage/cache"` | 1–255 bytes. Relative to project root. Created if missing and must be writable (write probe at load). Holds `sessions/` and `ratelimit/`. |
+| `cache_directory` | string | `"storage/cache"` | 1–255 bytes. Relative to project root. Created if missing and must be writable (write probe at load). Holds `sessions/`, `ratelimit/` and `dbconfirmations/`. |
 
 ### `logging`
 
@@ -203,7 +233,45 @@ Limits are per token id, not per IP. Every authenticated `/mcp` request counts, 
 
 | Key | Type | Default | Constraints / notes |
 |---|---|---|---|
-| `modules` | object | `{}` | Must be a JSON object if present. Reserved for future optional modules; **no module is implemented in v1** and this section currently has no effect. See [architecture.md](architecture.md#future-database-module-extension-path). |
+| `modules.database` | boolean | `false` | Registers the database module (30 `db_*` tools and the `db_*` scopes). Requires `database.enabled=true` for the module to be usable; when `false`, no database tools are registered and no PDO connection is ever opened. |
+| `modules.server_info` | boolean | `true` | Registers the 6 `server_*` diagnostics tools. Can be disabled independently of the database and filesystem modules. |
+
+Unknown keys in `modules` are preserved as free-form values for forward compatibility and currently have no effect.
+
+### `database`
+
+| Key | Type | Default | Constraints / notes |
+|---|---|---|---|
+| `enabled` | boolean | `false` | Second switch for the database module (both `modules.database` and `database.enabled` must be `true`). |
+| `default_connection` | string | `"default"` | 1–64 bytes. When `connections` is non-empty, this name must exist in `connections`. |
+| `require_confirmation_for_destructive` | boolean | `true` | When `true` (recommended), write-class statements executed via `db_execute_query` (`INSERT`, `UPDATE`, `CREATE`, `ALTER`, `REPLACE`) also use the two-phase confirmation workflow. Destructive statements (`DELETE`, `TRUNCATE`, `DROP`, `GRANT`, unrecognized kinds) always require confirmation regardless of this key. |
+| `max_query_execution_time` | integer | `15` | 1–600 seconds. Per-query statement time cap, applied at connection open on MySQL/MariaDB (`MAX_EXECUTION_TIME` / `max_statement_time` session setting; ignored when the server build does not support it). SQLite has no per-query interrupt through PDO; use `limits`/`database.max_result_rows` and query design there. |
+| `max_result_rows` | integer | `500` | 1–100000. Default/maximum rows returned or exported per call. |
+| `max_result_bytes` | integer | `1048576` (1 MiB) | 1024–10485760. Cap on result payload size; results report `truncated: true` when hit. |
+| `max_export_size` | integer | `52428800` (50 MiB) | 1024–4294967296. Cap on exported file size; the file is deleted if the cap is exceeded. |
+| `confirmation_ttl_seconds` | integer | `300` | 30–86400. Lifetime of a pending destructive-operation confirmation. |
+| `secret` | string | `""` | 0–4096 bytes. HMAC-SHA256 key used to sign confirmation records. Recommended: set via `${ENV:...}` to a long random value. When empty, a key is derived from existing token hashes and the cache directory; never adopt the derived fallback across hosts/clusters. |
+| `export_directory` | string | `"storage/exports"` | 1–255 bytes, resolved against the project root (or absolute). Must be writable/creatable; kept outside the web root. Exports are written there with generated names and are never served over HTTP. |
+| `connections` | object | `{}` | Allowlist of connections keyed by name. Only names present here can be addressed by tools; agents can never supply hosts, DSNs or credentials. |
+
+Each `database.connections.<name>` object supports:
+
+| Key | Type | Default | Constraints / notes |
+|---|---|---|---|
+| `driver` | string | — | **Required.** One of `mysql`, `maria`, `sqlite`. `mysql`/`maria` use `pdo_mysql`; `sqlite` uses `pdo_sqlite` (useful for hermetic tests and local files). |
+| `host` | string | `"localhost"` | MySQL/MariaDB host (ignored for SQLite unless a `dsn` is set). |
+| `port` | integer | `3306` | 0–65535. |
+| `database` | string | `""` | Schema name for MySQL/MariaDB or file path for SQLite (required for SQLite unless `dsn` is set). |
+| `username` | string | `""` | Use `${ENV:...}` or the config file's restricted permissions. |
+| `password` | string | `""` | Never returned by tools, logs or summaries. Use `${ENV:...}`. |
+| `charset` | string | `"utf8mb4"` | Connection charset. |
+| `dsn` | string | `""` | Optional full PDO DSN override (0–1024 bytes). |
+| `enabled` | boolean | `true` | Disabled connections are ignored by tools and `server_get_database_info`. |
+| `readonly` | boolean | `false` | Read-only connection: all mutations except read operations are refused even if permissions allow them. |
+| `timeout_seconds` | integer | `0` | 0–600. Connection timeout; `0` uses the driver default (5 s). |
+| `permissions` | object | see notes | Per-connection capability grants: `connect`, `read`, `write`, `insert`, `update`, `delete`, `schema`, `drop`, `export`. All default to `true` except `drop` (default `false`). |
+
+No database tools are registered and no connection is attempted unless `modules.database=true` and `database.enabled=true`. `server_get_database_info` reports each configured connection as `status: "skipped"` when the database module is disabled.
 
 ## Minimal configuration
 
@@ -240,10 +308,10 @@ It sets:
 - `app.environment: "production"`, `app.debug: false`
 - `mcp.supported_versions` with all four versions, legacy sessions enabled, 1 hour sliding TTL
 - one token (`primary-agent`) with `["read", "write"]`
-- `permissions.delete: false`, `permissions.archive: false`
+- `permissions.delete: false`, `permissions.archive: false`, the default nested `permissions.database` / `permissions.server_info` switches
 - `security.require_https: true`, `trust_proxy_headers: false`, default denied paths
 - full `limits`, `exclude`, `archive`, and `rate_limit` sections with their defaults
-- `modules: {}`
+- `modules.database: false`, `modules.server_info: true` and a full `database` section with an empty `connections` allowlist, ready to fill in
 
 ## Common configuration recipes
 
@@ -276,6 +344,32 @@ and a token with `"scopes": ["read"]`. Only the 14 read tools are visible.
 **Archive worker**
 
 Give the token `"scopes": ["read", "write", "archive"]`, keep `permissions.delete: false`, `permissions.archive: true` → 28 tools visible (all except `delete_file`, `delete_directory`, `delete_archive`).
+
+**Database module (least privilege, confirmation required)**
+
+```json
+"modules": { "database": true, "server_info": true },
+"database": {
+  "enabled": true,
+  "default_connection": "app_ro",
+  "secret": "${ENV:ASSISTANT_DB_SECRET}",
+  "export_directory": "storage/exports",
+  "connections": {
+    "app_ro": {
+      "driver": "mysql",
+      "host": "127.0.0.1",
+      "port": 3306,
+      "database": "app",
+      "username": "${ENV:ASSISTANT_DB_USER}",
+      "password": "${ENV:ASSISTANT_DB_PASSWORD}",
+      "readonly": true,
+      "permissions": { "connect": true, "read": true, "export": true, "write": false, "insert": false, "update": false, "delete": false, "schema": false, "drop": false }
+    }
+  }
+}
+```
+
+Give the token only `db_read` (plus `db_export` if exports are needed) and `server_info`. The `db_read` scope does not permit mutations, and confirmation records are signed with `database.secret` (set it explicitly in production). See [security.md](security.md#database-module-security) for the full threat model.
 
 ## Validation errors
 

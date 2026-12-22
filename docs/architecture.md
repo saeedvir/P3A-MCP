@@ -1,10 +1,10 @@
 # Architecture
 
-This document describes how the server is structured, how a request flows through it, where state lives, and how to extend it (including the documented, not-yet-implemented database module path).
+This document describes how the server is structured, how a request flows through it, where state lives, and how the optional database and server-diagnostics modules integrate.
 
 ## Design principles
 
-1. **Framework-free PHP 8.3+.** Only core PHP plus `ext-json` and `ext-zip` are required at runtime. There is no Composer dependency, build step, database, or shell execution.
+1. **Framework-free PHP 8.3+.** Only core PHP plus `ext-json` and `ext-zip` are required at runtime. There is no Composer dependency, build step, or shell execution. The optional database module uses PDO with `pdo_mysql`/`pdo_mariadb` or `pdo_sqlite` only when enabled and configured.
 2. **Single workspace, single boundary.** Every tool path is resolved through `PathGuard`, which canonicalizes paths, rejects escapes, and checks protected/denied patterns before any filesystem call.
 3. **One protocol endpoint, two eras.** `StreamableHttpTransport` speaks modern stateless MCP (`2026-07-28`) and legacy session-based MCP (`2025-11-25`, `2025-06-18`, `2025-03-26`) on the same `POST /mcp` URI.
 4. **Tools are declarative and thin.** Each tool has a JSON input schema, a required-scope list, and delegates to a service (`FileReader`, `FileWriter`, `DirectoryManager`, `FileManager`, `FileSearcher`, `ZipManager`).
@@ -35,6 +35,18 @@ src/
     RateLimiter.php         Fixed-window per-key limiter stored as JSON files
     SessionStore.php        Legacy MCP sessions stored as hashed JSON files
     SecurityValidator.php   HTTPS, Host allow-list, Origin allow-list, client IP
+  Database/
+    DatabaseManager.php     Allowlisted connections, capability checks, query/write execution, operation revalidation
+    ConnectionFactory.php   Named PDO connections (mysql/maria/sqlite), sanitized open errors
+    Drivers/                MysqlDriver, SqliteDriver: metadata, DDL validation, server info
+    Query/                  QueryClassifier (single-statement + kind), SqlBuilder (WHERE/ORDER BY), QueryExecutor, QueryResult
+    Schema/SchemaInspector.php  Databases, tables, columns, indexes, constraints, relationships
+    Confirmation/ConfirmationManager.php  HMAC-signed single-use confirmation records
+    Export/DatabaseExporter.php  Bounded CSV/SQL exports to the protected export directory
+  Server/
+    OperatingSystemDetector.php, WebServerDetector.php, CapabilityDetector.php
+    PhpConfigInspector.php  Effective ini directives + gated, redacted php.ini read
+    ServerInfoProvider.php  Aggregates diagnostics payloads
   Filesystem/
     PathResolver.php        Lexical normalization, Windows/device-name/control-char checks
     PathFilter.php          Glob include/exclude filtering
@@ -66,6 +78,8 @@ src/
       EditTools.php         13 create/edit/directory/mutation tools
       SearchTools.php       2 search tools
       ArchiveTools.php      6 ZIP tools
+      DatabaseTools.php     30 database discovery/query/mutation/confirmation/export tools
+      ServerInfoTools.php   6 server diagnostics tools
 tests/                      Self-contained test harness and suites
 storage/                    Runtime cache/state and logs (not web-accessible)
 ```
@@ -185,7 +199,25 @@ Key behaviors:
 - **Argument validation.** Each tool declares a strict JSON Schema (`additionalProperties: false`). Inside `execute()`, `Input::assertKnown` also rejects unknown keys at runtime (producing `isError: true`), and `Input` helpers enforce required/optional types and length bounds.
 - **Audit hooks.** `ToolDispatcher` records `tool.call` for every executed tool (success or failure) and records a `file.mutation` event for tools whose schema is not marked `readOnlyHint`. Sensitive argument values are summarized/redacted by `AuditLogger`.
 
-The 31 tools are split across four providers: `FilesystemTools` (10 read/discovery tools), `EditTools` (13 create/edit/directory/mutation tools), `SearchTools` (2 search tools), and `ArchiveTools` (6 ZIP tools). See [mcp.md](mcp.md#tool-reference) for the complete list.
+The 67 tools are split across six providers: `FilesystemTools` (10 read/discovery tools), `EditTools` (13 create/edit/directory/mutation tools), `SearchTools` (2 search tools), `ArchiveTools` (6 ZIP tools), `DatabaseTools` (30 database tools, registered only when the database module is enabled), and `ServerInfoTools` (6 diagnostics tools, registered unless `modules.server_info=false`). See [mcp.md](mcp.md#tool-reference) for the complete list.
+
+### Database tools and two-phase confirmation
+
+Database tools never see credentials or connection strings from arguments: they accept only a configured connection name, and `ConnectionFactory` resolves it against the `database.connections` allowlist. `DatabaseManager::requireCapability()` layers the checks:
+
+1. Module enabled (`modules.database` and `database.enabled`).
+2. Token scope (`db_read`, `db_write`, `db_delete`, `db_schema`, `db_export`, `db_drop`) via `Authorization::assertAllowed()`.
+3. Global permission (`permissions.database.*`, including `readonly`).
+4. Per-connection grant (`database.connections.<name>.permissions.*`).
+5. Read-only overrides (`permissions.database.readonly`, `connections.<name>.readonly`) — never applied to read/connect.
+
+SQL from `db_execute_query` is classified by `QueryClassifier` (single-statement enforcement outside quotes/comments; leading-keyword kind detection) and `QueryExecutor` re-checks that read calls only allow `SELECT`/`SHOW`/`DESCRIBE`/`EXPLAIN`. Statements are executed with native prepared statements (`ATTR_EMULATE_PREPARES=false`) and bound values. Result rows/bytes are capped, cells clipped, and binary cells base64-encoded. Structuring tools (`db_get_records`, `db_insert_record`, `db_update_record`, `db_delete_record`, `db_create_table`, `db_alter_table`) build SQL through validated identifier quoting and parameter binding.
+
+Destructive operations are frozen into a confirmation record by `ConfirmationManager::prepare()` (stored at `storage/cache_directory/dbconfirmations/<sha256(operation_id)>.json`, HMAC-signed with `database.secret`). `db_confirm_operation` validates ownership, expiry, HMAC and challenge, deletes the record before execution (single-use), calls `DatabaseManager::revalidateOperation()` to re-check all permission layers, then executes the stored frozen statements. Rejected attempts burn the record and are audited.
+
+### Server diagnostics
+
+`ServerInfoProvider` aggregates `OperatingSystemDetector`, `WebServerDetector`, `CapabilityDetector` and `PhpConfigInspector`. Detection is reflection/constant based only: no `phpinfo()`, no shell or process execution, and client-supplied headers are never used to identify the web server. Unknown values are reported as `null` with a `note` rather than guessed. `server_get_php_config` returns the raw loaded php.ini file only when the request explicitly asks for it and `permissions.server_info.php_ini_file_read=true`, and replaces sensitive lines with `[redacted]` in either case. `server_get_database_info` reports curated connection metadata and skips probing entirely when the database module is disabled.
 
 ## Storage and state
 
@@ -195,6 +227,8 @@ All runtime state lives under `storage/` (paths configured by `storage.cache_dir
 |---|---|---|
 | `storage/cache/sessions/<sha256(session-id)>.json` | Legacy session: `id`, `token_id`, `protocol_version`, `client_info`, `created_at`, `last_seen`, `expires_at` | Session id is 48 lowercase hex characters; filename is its SHA-256. Stored session id is validated on read. Expired sessions are deleted when accessed. `SessionStore::cleanup()` removes expired, stale, or corrupt `*.json` session files. |
 | `storage/cache/ratelimit/<sha256(key)>.json` | Fixed-window counter: `window_start`, `count` | Key is `token:<token-id>`; only the hash is used in the filename and the raw key is never stored. Window rolls over when elapsed or when the clock moves backwards; blocked requests do not increment the counter. Disabled limiter writes nothing. |
+| `storage/cache/dbconfirmations/<sha256(operation-id)>.json` | Pending destructive database operation: `operation_id`, `token_id`, `challenge`, `operation` (frozen action/connection/statements), `hmac`, `created_at`, `expires_at` | Created only by destructive/confirmation-gated database tools; deleted on confirm, cancel, rejection or expiry. Single-use and token-bound. |
+| `database.export_directory` (default `storage/exports/`) | CSV/SQL database exports (`export-YYYYMMDD-HHMMSS-<table>.<ext>`) | Created on demand by `DatabaseExporter`; protected from workspace tools and never web-served. |
 | `storage/logs/app.log` (+ `.1`, `.2`, ...) | Operational events (`debug`/`info`/`warning`/`error`) | JSON lines; size-based rotation (`logging.max_file_bytes`), keeps `logging.max_files` total files (active plus rotations), occasional automatic `prune()` of rotated files older than `logging.retention_days`. |
 | `storage/logs/audit.log` (+ rotations) | Security and audit events | Same JSON-lines format and rotation. |
 
@@ -209,7 +243,7 @@ Every line is one JSON object:
 ```
 
 - `app.log` events include `mcp.request`, `http.rejected`, `http.unhandled_exception`, `mcp.internal_error`, `tool.internal_error`.
-- `audit.log` events include `auth.failure`, `security.violation`, `tool.call`, `file.mutation`, `session.created`, `session.terminated`.
+- `audit.log` events include `auth.failure`, `security.violation`, `tool.call`, `file.mutation`, `session.created`, `session.terminated`, plus database events `db.connection.opened`, `db.query`, `db.mutation`, `db.export`, `db.confirmation.created`, `db.confirmation.executed`, `db.confirmation.rejected`.
 
 Redaction is applied twice: `AuditLogger::summarizeArguments` replaces sensitive argument values with `[redacted N bytes]`, then `Logger::redact` recursively overwrites keys matching token/authorization/password/secret/content/body regexes with `[redacted]`, replaces `Bearer <value>` strings with `Bearer [redacted]`, and clips long strings to 500 characters plus an ellipsis. See [security.md](security.md#logging-and-redaction).
 
@@ -235,18 +269,11 @@ Three layers of errors are used:
 
 Transport error responses include `jsonrpc: "2.0"` and omit `id` when no valid request id could be determined.
 
-## Future database module extension path
+## Module registration and extension
 
-> **Status: not implemented in v1.** The `modules` configuration section is accepted and reserved, but the server currently registers no database tools, no database connections, and no dependencies on any database extension. This section only documents the intended extension path so future work can follow the existing boundaries.
+Modules are optional tool providers wired into the same `ToolRegistry` and `ToolDispatcher`, so authorization, visibility, deterministic ordering, auditing and error mapping work unchanged.
 
-The tool layer is deliberately decoupled from transport and protocol:
+- **Database module** (`src/Database/`, `DatabaseTools`): registered in `Bootstrap` only when `modules.database=true`; every capability additionally requires `database.enabled=true`. Configuration is validated fail-closed in `Config::normalizeAndValidate()`/`databaseConnections()`: connection names form an allowlist, drivers are limited to `mysql`/`maria`/`sqlite`, and `default_connection` must exist when connections are configured. Credentials stay in config/env and are never returned by tools or written to logs.
+- **Diagnostics module** (`src/Server/`, `ServerInfoTools`): registered unless `modules.server_info=false`; each tool requires the `server_info` scope plus its fine-grained `permissions.server_info.*` switch.
 
-1. **Configuration.** `modules` is already a free-form JSON object preserved by `Config`. A future module would add a validated subsection such as `modules.database` (DSN pieces or host/port/database/user/password via `${ENV:...}`, allowed operations, row limits, timeouts). Secrets should be provided through environment interpolation and never logged. Validation should fail closed (`Config` is the single place for schema checks and defaults).
-2. **Service layer.** Add a service under `src/Database/` (for example `DatabaseManager` / query executor) that owns connections, parameter binding, row limits and timeout enforcement. Use PDO with native prepared statements and `PDO::ATTR_EMULATE_PREPARES = false`; do not add a Composer dependency. Credentials come from config/env, not from tool arguments. Use the same exception hierarchy so failures map to `isError: true` without leaking connection strings.
-3. **Tool provider.** Add `src/Mcp/Tool/DatabaseTools.php` implementing a `register(ToolRegistry $registry)` method in the same style as `FilesystemTools`/`ArchiveTools`, returning `ClosureTool` instances with strict `Schema` definitions, `Input` validation, and explicit scope declarations.
-4. **New scopes.** Database access is a different capability from filesystem access. Introduce one or more new scope names (for example `database.read`, `database.write`) in `Config::SCOPES`, `Authorization::effectiveScopes`, `permissions`, and the CLI `token:generate` validation. Do not reuse `read`/`write` for SQL access; filesystem and database permissions should be grantable independently. Keep `permissions.read` mandatory for the filesystem server only if the module remains part of this server; alternatively gate the module on `permissions.database=true`.
-5. **Wiring.** In `Bootstrap`, only instantiate the module when enabled and configured (`modules.database.enabled === true`), then call `$tools->register($registry)`. `ToolDispatcher`, `McpServer` and the transport need no changes: tool visibility, ordering, auditing and error mapping already work per tool.
-6. **Audit and limits.** Feed database tool calls through the existing `ToolDispatcher` hooks. Add redaction rules for SQL text and bound parameters in `AuditLogger::SENSITIVE_KEYS` (and extend `Logger::redact`) before logging any SQL. Enforce row/result-size limits analogous to `limits.max_read_bytes` and `limits.max_search_results`, and apply per-request timeouts via the database driver rather than shell commands.
-7. **Tests.** Add a `database` suite that is skipped when the PDO driver or a test database is unavailable, plus unit tests for configuration validation and scope visibility. Keep the same harness (`TestEnvironment`) so the module is exercised through `TestMcp::modern`/`legacy`.
-
-Keeping the module behind a provider + service + new scopes means v1 behavior, security invariants, and existing tests are unaffected when the module is absent.
+To add another module, follow the same pattern: validate its configuration section in `Config`, add its scopes to `Config::SCOPES` and `Authorization` (with a matching `moduleEnabled()` branch), extend `AuditLogger::SENSITIVE_KEYS` for any secret-bearing arguments, register a new `ClosureTool` provider from `Bootstrap`, and add a suite under `tests/suites/` that covers scope visibility, success and failure paths. Keep module state under `storage/` or a configured protected directory, never inside the agent workspace, and never use shell execution to implement it.

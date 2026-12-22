@@ -612,3 +612,123 @@ final class TestMcp
         ]);
     }
 }
+
+/**
+ * Hermetic database test environment: enables the database module with SQLite
+ * file connections (fresh file per env, no production databases) and defines
+ * the db_* / server_info scoped tokens used across the database suites.
+ */
+final class DbTestEnv
+{
+    public const TOKEN_FULL = 'mcp_db_full_token';
+    public const TOKEN_RO = 'mcp_db_ro_token_x';
+    public const TOKEN_WRITER = 'mcp_db_writer_raw';
+
+    /**
+     * @param array<string, mixed> $extra extra overrides, deep-merged over the database defaults
+     */
+    public static function create(array $extra = []): TestEnvironment
+    {
+        $dir = dirname(__DIR__) . '/.tmp/dbfx-' . bin2hex(random_bytes(5));
+        if (!mkdir($dir, 0777, true) && !is_dir($dir)) {
+            throw new RuntimeException('Unable to create database fixture directory.');
+        }
+
+        $base = [
+            'modules' => ['database' => true, 'server_info' => true],
+            'database' => [
+                'enabled' => true,
+                'default_connection' => 'test',
+                'secret' => 'test-confirmation-secret',
+                'connections' => [
+                    'test' => [
+                        'driver' => 'sqlite',
+                        'database' => $dir . '/main.sqlite',
+                        'permissions' => ['drop' => true],
+                    ],
+                    'readonly' => [
+                        'driver' => 'sqlite',
+                        'database' => $dir . '/ro.sqlite',
+                        'readonly' => true,
+                    ],
+                ],
+            ],
+            'permissions' => ['database' => ['drop' => true]],
+            'auth' => ['tokens' => [
+                [
+                    'id' => 'db-full',
+                    'token_sha256' => hash('sha256', self::TOKEN_FULL),
+                    'scopes' => ['read', 'write', 'delete', 'archive', 'db_read', 'db_write', 'db_delete', 'db_schema', 'db_export', 'db_drop', 'server_info'],
+                ],
+                [
+                    'id' => 'db-ro',
+                    'token_sha256' => hash('sha256', self::TOKEN_RO),
+                    'scopes' => ['db_read'],
+                ],
+                [
+                    'id' => 'db-writer',
+                    'token_sha256' => hash('sha256', self::TOKEN_WRITER),
+                    'scopes' => ['db_read', 'db_write', 'db_export'],
+                ],
+            ]],
+        ];
+
+        return TestEnvironment::create(self::deepMerge($base, $extra));
+    }
+
+    /**
+     * Standard fixture: users (3 rows) + orders (1 row) + products (FK to users, raw PDO).
+     */
+    public static function fixture(TestEnvironment $env, string $token = self::TOKEN_FULL): void
+    {
+        $env->tool('db_create_table', [
+            'table' => 'users',
+            'columns' => [
+                ['name' => 'id', 'type' => 'INTEGER', 'nullable' => false, 'primary_key' => true],
+                ['name' => 'name', 'type' => 'TEXT', 'nullable' => false],
+                ['name' => 'age', 'type' => 'INTEGER'],
+            ],
+        ], $token);
+        $rows = [[1, 'alice', 30], [2, 'bob', 25], [3, 'carol', 40]];
+        foreach ($rows as $row) {
+            $env->tool('db_insert_record', [
+                'table' => 'users',
+                'values' => ['id' => $row[0], 'name' => $row[1], 'age' => $row[2]],
+            ], $token);
+        }
+        $env->tool('db_create_table', [
+            'table' => 'orders',
+            'columns' => [
+                ['name' => 'id', 'type' => 'INTEGER', 'nullable' => false, 'primary_key' => true],
+                ['name' => 'user_id', 'type' => 'INTEGER'],
+                ['name' => 'note', 'type' => 'TEXT'],
+            ],
+        ], $token);
+        $env->tool('db_insert_record', [
+            'table' => 'orders',
+            'values' => ['id' => 100, 'user_id' => 1, 'note' => 'first order'],
+        ], $token);
+
+        // FK table + an explicit index, created through raw PDO (the tool layer
+        // intentionally has no FK clause builder).
+        $path = (string) $env->config->get('database.connections.test.database');
+        $pdo = new PDO('sqlite:' . $path);
+        $pdo->exec('CREATE TABLE products ('
+            . 'id INTEGER PRIMARY KEY, name TEXT, user_id INTEGER, price REAL, '
+            . 'FOREIGN KEY (user_id) REFERENCES users(id))');
+        $pdo->exec("INSERT INTO products (id, name, user_id, price) VALUES (1, 'widget', 2, 9.5)");
+        $pdo->exec('CREATE INDEX idx_users_name ON users(name)');
+    }
+
+    private static function deepMerge(array $base, array $extra): array
+    {
+        foreach ($extra as $key => $value) {
+            if (is_array($value) && isset($base[$key]) && is_array($base[$key]) && !array_is_list($value) && !array_is_list($base[$key])) {
+                $base[$key] = self::deepMerge($base[$key], $value);
+            } else {
+                $base[$key] = $value;
+            }
+        }
+        return $base;
+    }
+}

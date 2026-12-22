@@ -86,4 +86,45 @@ return [
         Assert::true($check !== null);
         Assert::true($check['ok'], 'disabled permissions do not warn');
     },
+
+    'doctor_checks_enabled_database_module_and_its_scope_coverage' => static function (): void {
+        $env = DbTestEnv::create(['database' => ['secret' => '']]);
+        [$code, $json] = doctor_json($env->configPath);
+        Assert::same(0, $code, 'Recommended-level database warnings must not fail doctor');
+
+        $connections = doctor_check($json, 'database.connections');
+        Assert::true($connections !== null && $connections['ok'], 'configured sqlite connections have available PDO drivers');
+        Assert::contains('2 enabled connection', $connections['detail']);
+
+        $secret = doctor_check($json, 'database.secret');
+        Assert::true($secret !== null);
+        Assert::same('recommended', $secret['severity']);
+        Assert::false($secret['ok'], 'empty database.secret produces a warning, not a failure');
+
+        Assert::true(doctor_check($json, 'database.permissions') !== null);
+        Assert::true(doctor_check($json, 'database.confirmations') !== null);
+        Assert::true(doctor_check($json, 'database.export_directory') !== null);
+
+        $coverage = doctor_check($json, 'permissions.token-coverage');
+        Assert::true($coverage !== null && $coverage['ok'], 'the full token covers every enabled database scope');
+
+        $module = doctor_check($json, 'module.server_info');
+        Assert::true($module !== null && $module['ok']);
+        Assert::contains('php_ini_file_read=off', $module['detail']);
+
+        // Without any database scope on the token, the coverage check names the database permission.
+        $noDbToken = DbTestEnv::create([
+            'auth' => ['tokens' => [[
+                'id' => 'fs-only',
+                'token_sha256' => hash('sha256', 'mcp_db_doctor_fixture_tok'),
+                'scopes' => ['read', 'write'],
+            ]]],
+        ]);
+        [$code2, $json2] = doctor_json($noDbToken->configPath);
+        Assert::same(0, $code2);
+        $cov2 = doctor_check($json2, 'permissions.token-coverage');
+        Assert::true($cov2 !== null && !$cov2['ok']);
+        Assert::contains('permissions.database.read', $cov2['detail']);
+        Assert::contains('db_read', $cov2['detail']);
+    },
 ];

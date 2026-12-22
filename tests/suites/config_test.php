@@ -284,9 +284,14 @@ return [
         Assert::true(is_string($raw) && $raw !== '', 'Example config must exist');
         $example = json_decode($raw, true, 64, JSON_THROW_ON_ERROR);
         Assert::true(is_array($example));
-        foreach (['app', 'mcp', 'auth', 'permissions', 'workspace', 'storage', 'logging', 'limits', 'exclude', 'security', 'archive', 'rate_limit', 'diagnostics', 'modules'] as $section) {
+        foreach (['app', 'mcp', 'auth', 'permissions', 'workspace', 'storage', 'logging', 'limits', 'exclude', 'security', 'archive', 'rate_limit', 'diagnostics', 'modules', 'database'] as $section) {
             Assert::true(array_key_exists($section, $example), 'Example config is missing section: ' . $section);
         }
+        Assert::same(false, $example['modules']['database'], 'Example keeps the database module disabled');
+        Assert::same(true, $example['modules']['server_info'], 'Example enables server diagnostics');
+        Assert::same(false, $example['database']['enabled'], 'Example keeps database connections disabled');
+        Assert::same(false, $example['permissions']['server_info']['php_ini_file_read'], 'Example keeps raw php.ini reads off');
+        Assert::same(false, $example['permissions']['database']['drop'], 'Example keeps database drop off');
         Assert::true(!array_key_exists('token', $example['auth']['tokens'][0]), 'Example must not contain a plaintext token key');
         Assert::matches('/^[a-f0-9]{64}$/', (string) $example['auth']['tokens'][0]['token_sha256']);
         Assert::same(true, $example['security']['require_https'], 'Example defaults to HTTPS enforcement');

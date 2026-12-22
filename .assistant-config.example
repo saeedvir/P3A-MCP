@@ -33,11 +33,36 @@
       }
     ]
   },
+  "modules": {
+    "database": false,
+    "server_info": true
+  },
   "permissions": {
     "read": true,
     "write": true,
     "delete": false,
-    "archive": false
+    "archive": false,
+    "database": {
+      "enabled": true,
+      "readonly": false,
+      "read": true,
+      "write": true,
+      "delete": true,
+      "schema": true,
+      "drop": false,
+      "export": true,
+      "require_confirmation_for_destructive": true
+    },
+    "server_info": {
+      "enabled": true,
+      "general": true,
+      "web_server_info": true,
+      "php_info": true,
+      "php_config": true,
+      "php_ini_file_read": false,
+      "database_info": true,
+      "hostname": false
+    }
   },
   "workspace": {
     "root": "/home/USERNAME/private/assistant-workspace"
@@ -121,5 +146,17 @@
     "public_health": true,
     "health_endpoint": "/health"
   },
-  "modules": {}
+  "database": {
+    "enabled": false,
+    "default_connection": "default",
+    "require_confirmation_for_destructive": true,
+    "max_query_execution_time": 15,
+    "max_result_rows": 500,
+    "max_result_bytes": 1048576,
+    "max_export_size": 52428800,
+    "confirmation_ttl_seconds": 300,
+    "secret": "",
+    "export_directory": "storage/exports",
+    "connections": {}
+  }
 }

@@ -1,22 +1,28 @@
-# PHP AI Assistant — MCP File-Management Server
+# PHP AI Assistant — MCP File, Database & Diagnostics Server
 
-A production-oriented, framework-free **PHP 8.3+** server that exposes a single isolated workspace to AI agents through the **Model Context Protocol (MCP)** over **Streamable HTTP**.
+A production-oriented, framework-free **PHP 8.3+** server that exposes a single isolated workspace, optional allowlisted databases and native PHP server diagnostics to AI agents through the **Model Context Protocol (MCP)** over **Streamable HTTP** (with optional light co-existence on the same endpoint).
 
-It is designed for Linux shared hosting: plain PHP files, no Composer install, no Node/Python/Docker/Redis, no database, and no shell execution. Every filesystem operation is validated centrally and confined to one configured workspace directory.
+It is designed for Linux shared hosting: plain PHP files, no Composer install, no Node/Python/Docker/Redis, no shell execution, and no database dependency unless the optional database module is enabled. Every filesystem operation is validated centrally and confined to one configured workspace directory.
 
-- **31 MCP tools** for discovery, reading, searching, editing, directories, permissions and ZIP archives.
+- **67 MCP tools** across three independently switchable modules:
+  - 31 filesystem tools (discovery, reading, searching, editing, directories, permissions, ZIP archives).
+  - 30 database tools (discovery/schema inspection, record queries, mutations, bounded CSV/SQL exports) registered only when `modules.database=true` and `database.enabled=true` (disabled by default).
+  - 6 server diagnostics tools (`server_*`), native PHP only, read-only, registered unless `modules.server_info=false`.
+- **Two-phase human confirmation** for every destructive database operation (filtered delete, truncate, drop, destructive DDL and destructive/write-class `db_execute_query` statements): frozen preview, single-use HMAC-signed challenge, TTL, token binding and permission re-validation at execution time.
 - **Dual-era MCP protocol** on one `POST /mcp` endpoint:
   - Modern `2026-07-28`: stateless, `server/discover`, strict header/body agreement, `resultType` on every result.
   - Legacy `2025-11-25`, `2025-06-18`, `2025-03-26`: `initialize` + `Mcp-Session-Id` sessions, `DELETE` termination.
 - **Bearer-token authentication** with SHA-256 hashes only (plaintext tokens are rejected by configuration validation).
-- **Layered authorization**: token scopes ∩ server-wide `permissions.*`; tools the caller cannot use are hidden from `tools/list` and rejected as unknown.
+- **Layered authorization**: token scopes ∩ server-wide `permissions.*` ∩ module and per-connection grants; tools the caller cannot use are hidden from `tools/list` and rejected as unknown.
 - **Central workspace isolation** (`PathGuard`): traversal, absolute paths, symlinks, control characters, device names, protected configuration/log/cache paths and denied filename patterns.
 - **Hardened ZIP handling**: Zip Slip, symlink entries, encrypted entries, entry-count/size/ratio limits (zip-bomb protection), streaming byte caps, no overwrite by default, rollback of partial extraction.
+- **Database safety**: allowlisted named connections only (no agent-supplied hosts/credentials), prepared statements, single-statement enforcement, read-only statement filtering, result/row/export size caps, credential redaction, and an optional read-only mode.
+- **Diagnostics safety**: no `phpinfo()`, no shell/process execution, detected-vs-unknown reporting, php.ini reads gated by `permissions.server_info.php_ini_file_read` with line redaction.
 - **Structured JSON-lines logging** (`app.log`, `audit.log`) with size-based rotation, retention pruning and secret/content redaction.
 - **File-backed rate limiting** and **file-backed legacy sessions** with sliding expiry.
-- Tested with an automated suite (`php tests/run.php`, 51 tests) and live-tested against a real OpenCode `2.6.4` client (discovery, `tools/list`, `tools/call` through Code Mode).
+- Tested with an automated suite (`php tests/run.php`, 83 tests across 11 suites, including hermetic SQLite database tests and live MySQL driver tests) and live-tested against a real OpenCode `2.6.4` client (discovery, `tools/list`, `tools/call` through Code Mode).
 
-No database module is implemented in v1. The extension path is documented in [docs/architecture.md](docs/architecture.md#future-database-module-extension-path).
+The database module is disabled by default (`.assistant-config.example` keeps it off) and uses PDO only when enabled. See [docs/architecture.md](docs/architecture.md#module-registration-and-extension) for the module architecture.
 
 ---
 
@@ -27,8 +33,9 @@ No database module is implemented in v1. The extension path is documented in [do
 | PHP **8.3+** | CLI and web SAPI (PHP-FPM, mod_php, LiteSpeed, CGI). |
 | `ext-json` | Required. |
 | `ext-zip` | Required for archive tools. |
+| `ext-pdo` + `pdo_mysql` / `pdo_mariadb` and/or `pdo_sqlite` | Required only when the database module is enabled; checked by `doctor`. |
 | `ext-mbstring`, `ext-fileinfo`, `ext-zlib` | Recommended (UTF-8 handling, MIME detection, compression). |
-| Writable directories | `storage/cache` (sessions + rate-limit state) and `storage/logs` (when logging is enabled). |
+| Writable directories | `storage/cache` (sessions, rate-limit state, pending database confirmations) and `storage/logs` (when logging is enabled). Also `database.export_directory` (default `storage/exports`, created on demand) when the database module is enabled. |
 | A workspace directory | Must exist, be readable/writable by PHP, outside the public web root. |
 
 `token:generate` uses `random_bytes()` (PHP core CSPRNG); no additional extension is required.
@@ -49,7 +56,8 @@ Edit `.assistant-config`:
 
 - Set `workspace.root` to an **existing absolute directory** outside the web root (for example `/home/USERNAME/private/assistant-workspace`). The example uses a placeholder and is intentionally not usable until edited.
 - Keep `security.require_https` as `true` in production.
-- The example starts least-privilege: one token with `read` + `write` scopes, `permissions.delete=false`, `permissions.archive=false`.
+- The example starts least-privilege: one token with `read` + `write` scopes, `permissions.delete=false`, `permissions.archive=false`, `modules.database=false` (with `database.enabled=false`), `modules.server_info=true`, `permissions.database.drop=false`, `permissions.server_info.php_ini_file_read=false` and `permissions.server_info.hostname=false`.
+- To enable database access, set `modules.database=true` and `database.enabled=true`, define least-privilege `database.connections.<name>` entries (using `${ENV:...}` for credentials), set `database.secret` to a long random value, and grant the required `db_*` scopes to a dedicated token. Start with a `readonly` connection and `db_read` only.
 
 Configuration is strict JSON (no comments, no trailing commas). Strings may reference environment variables with `${ENV:NAME}`.
 
@@ -157,15 +165,35 @@ Tools are registered by group and sorted deterministically by name. Each tool de
 
 `zip_create`, `zip_add`, `zip_extract` (require `write` + `archive`), `delete_archive` (requires `delete` + `archive`)
 
+### Server diagnostics (scope: `server_info`) — 6 tools
+
+`server_get_info`, `server_get_web_server_info`, `server_get_php_info`, `server_get_php_config`, `server_check_capabilities`, `server_get_database_info` — registered unless `modules.server_info=false`; each tool additionally requires its `permissions.server_info.*` switch (`general`, `web_server_info`, `php_info`, `php_config`, `database_info`) and `server_get_php_config` only returns the raw php.ini when `include_ini_file=true` and `php_ini_file_read=true` (redacted either way).
+
+### Database (scopes: `db_read`, `db_write`, `db_delete`, `db_schema`, `db_export`, `db_drop`) — 30 tools
+
+Registered only when `modules.database=true` and `database.enabled=true` and only against allowlisted `database.connections` entries (default driver set: `mysql`, `maria`, `sqlite`). All agent-facing arguments are validation/schema-level only: SQL text is rejected in structure tools, values are bound, and destructive operations require two-phase confirmation.
+
+- **Discovery / schema inspection (`db_read`) — 13:** `db_list_connections`, `db_test_connection`, `db_get_server_info`, `db_list_databases`, `db_list_tables`, `db_list_views`, `db_describe_table`, `db_get_columns`, `db_get_indexes`, `db_get_foreign_keys`, `db_get_constraints`, `db_get_table_status`, `db_get_table_relationships`.
+- **Query / record reads (`db_read`) — 5:** `db_execute_query` (single statement; `SELECT`/`SHOW`/`DESCRIBE`/`EXPLAIN` run directly), `db_get_records`, `db_count_records`, `db_search_records`, `db_explain_query`.
+- **Mutations (`db_write`/`db_delete`/`db_schema`/`db_drop`) — 7:** `db_insert_record`, `db_update_record`, `db_delete_record` (confirmation-gated), `db_create_table`, `db_alter_table`, `db_truncate_table` (confirmation-gated), `db_drop_table` (confirmation-gated).
+- **Confirmation lifecycle (`db_read`) — 2:** `db_confirm_operation`, `db_cancel_operation`.
+- **Export (`db_export`) — 3:** `db_export_table`, `db_export_database`, `db_get_export_status`.
+
+Destructive operations return a frozen preview (`confirmation_required: true`, `operation_id`, `challenge`, `expires_at`, `preview`). Present the preview to the user and call `db_confirm_operation` only after explicit approval; challenges are single-use, HMAC-signed, time-limited, token-bound and re-validated before execution. See [docs/mcp.md](docs/mcp.md#confirmation-workflow-2-tools-declared-scope-db_read) and [docs/security.md](docs/security.md#database-module-security).
+
 ### Visible tool counts
 
-| Effective scopes | Visible tools |
+Filesystem tools (default permissions):
+
+| Effective scopes | Visible filesystem tools |
 |---|---|
 | `read` | 14 |
 | `read`, `write` | 25 |
 | `read`, `write`, `delete` | 27 |
 | `read`, `write`, `archive` | 28 |
 | `read`, `write`, `delete`, `archive` | 31 |
+
+Module scopes are additive: `db_read` adds 20 tools, `+db_write` 2, `+db_delete` 2, `+db_schema` 2, `+db_export` 3, `+db_drop` 1 (30 total); `server_info` adds 6. All scopes together → **67 tools**.
 
 Full per-tool arguments, behavior and limits are in [docs/mcp.md](docs/mcp.md#tool-reference).
 
@@ -175,14 +203,14 @@ Full per-tool arguments, behavior and limits are in [docs/mcp.md](docs/mcp.md#to
 
 ```bash
 php bin/assistant.php help
-php bin/assistant.php token:generate [--scopes=read,write,delete,archive] [--id=<id>] [--json]
+php bin/assistant.php token:generate [--scopes=read,write,delete,archive,db_read,db_write,db_delete,db_schema,db_export,db_drop,server_info] [--id=<id>] [--json]
 php bin/assistant.php doctor [--config=<path>] [--json]
 php bin/assistant.php tools:list [--config=<path>] [--json]
 php bin/assistant.php logs:prune [--config=<path>]
 ```
 
 - `token:generate` creates a random `mcp_...` bearer token and prints the token, its id, scopes and SHA-256 hash plus a ready-to-paste `auth.tokens` entry.
-- `doctor` checks PHP version, extensions, config validity, workspace/storage writability, token setup, HTTPS setting and protocol versions.
+- `doctor` checks PHP version, extensions, config validity, workspace/storage writability, token setup, HTTPS setting, protocol versions, token-scope coverage of enabled permissions, and — when the database module is enabled — enabled connections, PDO driver availability, export-directory writability, `database.secret`, confirmation TTL and permission summary (`module.server_info` reports diagnostics settings).
 - `tools:list` prints registered tools with required scopes.
 - `logs:prune` removes rotated log files older than `logging.retention_days`. Rotation also triggers an occasional automatic prune during logging.
 
@@ -205,18 +233,24 @@ src/
   Core/                     Config loader, container, HTTP request/response
   Filesystem/               Path resolver/guard helpers, reader, writer, scanner, searcher
   Archive/ZipManager.php    Safe ZIP create/add/list/inspect/extract/delete
+  Database/                 Allowlisted PDO connections (mysql/maria/sqlite), SQL classifier/executor,
+                            schema inspector, confirmation manager, bounded CSV/SQL exporter
+  Server/                   Native-PHP diagnostics detectors (OS, web server, PHP config/capabilities)
   Security/                 Authentication, authorization, path guard, rate limiter, sessions, request validator
   Logging/                  Logger (JSON lines, rotation, redaction), AuditLogger
   Mcp/                      JSON-RPC helpers, McpServer, StreamableHttpTransport, tool framework
-  Mcp/Tool/                 31 tools in FilesystemTools, EditTools, SearchTools, ArchiveTools
+  Mcp/Tool/                 67 tools across FilesystemTools, EditTools, SearchTools, ArchiveTools,
+                            DatabaseTools (30), ServerInfoTools (6)
   Exception/Exceptions.php  Domain exceptions
 storage/
-  cache/                    Sessions and rate-limit state (created automatically)
+  cache/                    Sessions, rate-limit state and pending database confirmations (created automatically)
+  exports/                  Database exports (created automatically when the database module is used; not web-served)
   logs/                     app.log and audit.log (created automatically)
 tests/
-  bootstrap.php             Test harness (Assert, TestEnvironment, TestMcp)
+  bootstrap.php             Test harness (Assert, TestEnvironment, DbTestEnv, TestMcp)
   run.php                   Test runner (optional substring filter)
-  suites/                   config, path_guard, filesystem, zip, mcp_protocol, security
+  suites/                   config, path_guard, filesystem, zip, mcp_protocol, security, bin, database,
+                            db_mysql, db_confirmation, server_info
 ```
 
 ---
@@ -232,7 +266,8 @@ php tests/run.php
 - Runs all suites in `tests/suites/`; exits non-zero on failure.
 - Pass a substring to filter suites/tests: `php tests/run.php security`.
 - Tests run in isolated temporary environments under `tests/.tmp/tests` with their own workspace, storage, logs and config. The directory is removed at the end unless `TEST_KEEP=1` is set.
-- Current state: **51 tests passing** across 6 suites (config 12, path_guard 7, filesystem 9, zip 7, mcp_protocol 12, security 4).
+- Current state: **83 tests passing** across 11 suites (config 12, path_guard 7, filesystem 9, zip 7, mcp_protocol 12, security 4, bin 4, database 14, db_mysql 5, db_confirmation 4, server_info 5).
+- The `database` suite is hermetic (SQLite). The `db_mysql` suite runs against a live local MySQL/MariaDB server (default `127.0.0.1:3306`, user `root`, empty password, scratch database `assistant_mcp_test`); it is skipped cleanly when no server is reachable. Start MySQL before running the full suite to exercise the live driver paths.
 - Syntax check all PHP files:
 
 ```bash
@@ -245,8 +280,8 @@ The live HTTP checks used during development (not part of the automated suite) v
 
 ## Documentation
 
-- [docs/architecture.md](docs/architecture.md) — request flow, components, storage, security boundaries, and the future database-module extension path.
-- [docs/security.md](docs/security.md) — threat model, authentication/authorization, workspace isolation, ZIP safety, logging/redaction, hardening checklist and known limitations.
+- [docs/architecture.md](docs/architecture.md) — request flow, components, storage, security boundaries, and the database/diagnostics module architecture.
+- [docs/security.md](docs/security.md) — threat model, authentication/authorization, workspace isolation, ZIP safety, database confirmation workflow, diagnostics gating, logging/redaction, hardening checklist and known limitations.
 - [docs/configuration.md](docs/configuration.md) — every configuration key with type, default, constraints and behavior; environment interpolation; token setup.
 - [docs/deployment.md](docs/deployment.md) — Apache/LiteSpeed shared hosting, Nginx, permissions, HTTPS/proxy settings, verification and cron.
 - [docs/mcp.md](docs/mcp.md) — dual-era protocol details, headers, error codes, session lifecycle, tool reference and client configuration.

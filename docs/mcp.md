@@ -335,7 +335,7 @@ curl -sS -X POST "https://assistant.example.com/mcp" \
 
 ## Compatibility notes
 
-- Verified live with **OpenCode `v2.6.4`**: `server/discover`, `tools/list` (31 tools), `tools/call` through Code Mode `tools.p3a.*` bridge, and session-based legacy `initialize` + `tools/list` + `tools/call`.
+- Verified live with **OpenCode `v2.6.4`**: `server/discover`, `tools/list` (31 filesystem tools on the v1 token; 67 total when the database and diagnostics scopes/modules are enabled), `tools/call` through Code Mode `tools.p3a.*` bridge, and session-based legacy `initialize` + `tools/list` + `tools/call`.
 - If a client only supports one era, use that era's handshake and ignore the other.
 - The `2025-06-18` and `2025-03-26` legacy versions are accepted only if listed in `mcp.supported_versions`; by default all four versions are supported.
 - The server does **not** implement `resources/read`, `prompts/get`, or any prompt/resource server-side methods; they are treated as unknown (JSON-RPC `-32601`) once era/header validation passes.
@@ -716,6 +716,109 @@ Permanently delete a `.zip` archive file from the workspace. Requires both `dele
 
 Result: `{ archive, deleted: true }`.
 
+### Database tools (module `database`; scopes `db_*`, 30 tools)
+
+The database module is registered only when `modules.database=true` and `database.enabled=true`. Every tool takes an optional `connection` argument (a configured connection name; omitted = `database.default_connection`) and works only against those allowlisted connections. `database` optionally selects the target schema for MySQL/MariaDB; for SQLite it is ignored. Credentials never appear in any result, error or log. Column names and table names are validated and identifier-quoted; values are always bound as parameters. Discovery/record tools also accept `database`; pagination uses `page`/`limit` (1-based, bounded) or `limit`/`offset`.
+
+Common filter arguments:
+
+- `where`: object mapping `column` to a scalar (equality) or `{"operator": "<op>", "value": <v>}` with operators `=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`, `LIKE`, `NOT LIKE`, `IN`, `NOT IN`, `IS NULL`, `IS NOT NULL` (`IN`/`NOT IN` values are arrays of at most 200 scalars). Column names are validated; values are never interpolated into SQL. Unfiltered updates/deletes are refused.
+- `order_by`: array (max 20) of `"column"` or `"column DESC"`/`"column ASC"`.
+
+#### Discovery and schema inspection (scope `db_read`, 13 tools)
+
+| Tool | Args | Result |
+|---|---|---|
+| `db_list_connections` | — | `{ default_connection, connections: [{ name, enabled, readonly, default }], note }` — no hosts or credentials. |
+| `db_test_connection` | `connection`, `database` | `{ connection, driver, pdo_driver, status: "ok", engine, version, detected, note, duration_ms }`; failures are sanitized. |
+| `db_get_server_info` | `connection`, `database` | Engine, server version, active database, charset, collation, server timezone. |
+| `db_list_databases` | `connection`, `database` | `{ connection, databases }` with system schemas hidden. |
+| `db_list_tables` | `connection`, `database`, `page`, `limit` | Paginated `{ connection, items, total, page, limit, has_more }`. |
+| `db_list_views` | `connection`, `database` | `{ connection, views }`. |
+| `db_describe_table` | `connection`, `database`, `table` (REQ) | `{ columns, indexes, constraints, status }`. |
+| `db_get_columns` | `connection`, `database`, `table` (REQ) | `{ connection, table, columns }`. |
+| `db_get_indexes` | `connection`, `database`, `table` (REQ) | `{ connection, table, indexes }`. |
+| `db_get_foreign_keys` | `connection`, `database`, `table` (REQ) | `{ connection, table, foreign_keys }` with local/referenced columns and rules. |
+| `db_get_constraints` | `connection`, `database`, `table` (REQ) | `{ connection, table, constraints }`. |
+| `db_get_table_status` | `connection`, `database`, `table` (REQ) | `{ connection, table, status }`. |
+| `db_get_table_relationships` | `connection`, `database`, `table` (REQ) | `{ connection, table, relationships }` (outgoing and incoming foreign keys). |
+
+#### Query and record tools (5 tools)
+
+| Tool | Scope | Args | Behavior |
+|---|---|---|---|
+| `db_execute_query` | declared `db_read`; runtime capability depends on statement kind | `connection`, `sql` (REQ, ≤8000), `params` (≤100 scalars), `limit`, `offset` | Exactly one statement per call (multi-statement input is rejected; a trailing semicolon is tolerated). `SELECT`/`SHOW`/`DESCRIBE`/`EXPLAIN` run immediately under `db_read` with row/byte caps and `LIMIT`/`OFFSET`. Write kinds (`INSERT`, `UPDATE`, `CREATE`, `ALTER`, `REPLACE`) require `db_write`/`db_schema` and are confirmation-gated when `database.require_confirmation_for_destructive=true`. Destructive kinds (`DELETE`, `TRUNCATE`, `DROP`, `GRANT`, `CALL`, `SET`, transaction control and anything unrecognized) require the matching capability and **always** return a confirmation preview instead of executing. |
+| `db_get_records` | `db_read` | `connection`, `database`, `table` (REQ), `columns`, `where`, `order_by`, `limit`, `offset` | Parameterized `SELECT` of a table. |
+| `db_count_records` | `db_read` | `connection`, `database`, `table` (REQ), `where` | `{ connection, table, count }`. |
+| `db_search_records` | `db_read` | `connection`, `database`, `table` (REQ), `term` (REQ, 1–500), `columns`, `limit`, `offset` | `LIKE %term%` across the listed columns (or all columns when omitted), wildcards escaped. |
+| `db_explain_query` | `db_read` | `connection`, `sql` (REQ) | `EXPLAIN` (MySQL) / `EXPLAIN QUERY PLAN` (SQLite) of a query. |
+
+#### Mutation tools (7 tools; destructive ones are confirmation-gated)
+
+| Tool | Scope | Args | Behavior |
+|---|---|---|---|
+| `db_insert_record` | `db_write` | `connection`, `database`, `table` (REQ), `values` (REQ object) | Inserts one row; returns `inserted`, `last_insert_id`. |
+| `db_update_record` | `db_write` | `connection`, `database`, `table` (REQ), `values` (REQ object), `where` (REQ non-empty) | Updates matching rows; returns `updated`. |
+| `db_delete_record` | `db_delete` | `connection`, `database`, `table` (REQ), `where` (REQ non-empty) | **Prepares** a filtered `DELETE` and returns a confirmation preview; nothing is deleted until `db_confirm_operation`. |
+| `db_create_table` | `db_schema` | `connection`, `database`, `table` (REQ), `columns` (REQ, 1–50 definitions), `if_not_exists`, `drop_if_exists` | Plain creation executes directly; `drop_if_exists=true` prepares a `DROP TABLE IF EXISTS` + `CREATE TABLE` and requires confirmation. |
+| `db_alter_table` | `db_schema` | `connection`, `database`, `table` (REQ), `add_columns`, `drop_columns`, `rename_table` | Adds/renames execute directly; dropping columns is destructive and returns a confirmation preview. |
+| `db_truncate_table` | `db_delete` | `connection`, `database`, `table` (REQ) | **Prepares** truncation (`TRUNCATE TABLE` on MySQL, `DELETE FROM` on SQLite); returns a confirmation preview. |
+| `db_drop_table` | `db_drop` | `connection`, `database`, `table` (REQ), `if_exists` | **Prepares** `DROP TABLE`; the `drop` capability is off by default. |
+
+Column definitions use `{"name", "type", "nullable"?, "default"?, "primary_key"?, "auto_increment"?, "unique"?}`; types are validated per driver before any DDL.
+
+#### Confirmation workflow (2 tools, declared scope `db_read`)
+
+Destructive operations never execute automatically. The preparation tool returns a frozen preview:
+
+```json
+{
+  "confirmation_required": true,
+  "operation_id": "<32 hex>",
+  "challenge": "<48 hex>",
+  "expires_at": "2026-01-01T12:05:00+00:00",
+  "expires_in_seconds": 300,
+  "preview": { "operation": "DELETE", "sql": "...", "affected_estimate": 3, "consequences": ["..."] },
+  "instruction": "Present this preview to the user and ask for explicit approval..."
+}
+```
+
+Present the preview to the user and call `db_confirm_operation` **only after explicit approval**:
+
+| Tool | Args | Result |
+|---|---|---|
+| `db_confirm_operation` | `operation_id` (REQ, 32 hex), `challenge` (REQ, 32–96 chars) | `{ operation_id, executed: true, action, connection, table, affected, duration_ms }`. |
+| `db_cancel_operation` | `operation_id` (REQ, 32 hex) | `{ operation_id, cancelled }` (`false` when no pending record exists). |
+
+Confirmation invariants:
+
+- The record is stored under `storage.cache_directory/dbconfirmations/<sha256(operation_id)>.json` and HMAC-SHA256-signed over `operation_id|challenge|operation` using `database.secret` (or a derived key when the secret is empty).
+- Records expire after `database.confirmation_ttl_seconds` (default 300 s) and are bound to the token id that prepared them. A different token cannot confirm or cancel them.
+- Every pending record is **single-use**: it is deleted on success, on cancellation, or on the first rejected attempt (wrong challenge, expired, tampered, foreign token). Replays fail with `Unknown or already executed confirmation operation`.
+- The stored SQL and parameters are frozen; the operation cannot be modified after preparation. Before execution, every permission layer (module switch, token scope, global permission, connection grant, read-only overrides) is re-checked, so revoking access between prepare and confirm prevents execution.
+- Lifecycle audit events: `db.confirmation.created`, `db.confirmation.executed`, `db.confirmation.rejected` (with `reason`: `unknown_operation`, `invalid_challenge`, `expired`, `tampered`, `foreign_operation`, `cancelled_by_user`). The raw challenge and SQL text are never logged.
+
+#### Export tools (scope `db_export`, 3 tools)
+
+| Tool | Args | Result |
+|---|---|---|
+| `db_export_table` | `connection`, `database`, `table` (REQ), `format` (`csv`/`sql`, default `csv`), `where`, `order_by`, `limit` | Streamed export in bounded chunks to `database.export_directory`; returns `file` (basename only), `rows`, `columns`, `size_bytes`, `duration_ms`. Exceeding `database.max_export_size` aborts and deletes the partial file. |
+| `db_export_database` | `connection`, `database`, `format`, `max_tables` (1–50, default 50) | Exports every table (refuses when the database has more tables than `max_tables`); returns `tables`, `rows`, `files`. |
+| `db_get_export_status` | — | `{ exports: [{ file, size_bytes, modified }], total }`. |
+
+### Server diagnostics tools (module `server_info`; scope `server_info`, 6 tools)
+
+Read-only, native PHP only — no `phpinfo()`, no shell commands, no command execution for capability detection. Each tool additionally requires its fine-grained `permissions.server_info.*` switch to be `true`; a disabled switch returns a tool error naming the switch. Values PHP cannot observe are reported as `null` with a note rather than guessed.
+
+| Tool | Permission switch | Result |
+|---|---|---|
+| `server_get_info` | `general` | OS family/name/release/architecture (with `detected`/`note`), PHP version/SAPI, timezone, server time (UTC ISO-8601), execution environment, basic extension availability. `hostname` is `null` with a note unless `permissions.server_info.hostname=true`. |
+| `server_get_web_server_info` | `web_server_info` | `{ identification, software_reported, gateway_interface, server_protocol, sapi, execution_mode, confidence, note }`. Identification uses `SERVER_SOFTWARE` only (never client headers); unknown setups report `identification: "unknown"`, `confidence: "none"` with a note. |
+| `server_get_php_info` | `php_info` | PHP version/version id/SAPI/int size/Zend version, sorted loaded extension list and count, PDO drivers, zend extensions, execution limits (`memory_limit`, `max_execution_time`, upload/post limits, `max_input_vars`), capability report, and `extension_status: { available, unavailable }`. |
+| `server_get_php_config` | `php_config` (+ `php_ini_file_read` for the raw file) | Args: `directives` (optional list of ≤100 names; omit for the recommended set), `include_ini_file` (default `false`). Returns `php_config: { loaded_file, scanned_files, directives: { name: { value, runtime_modifiable, source_section } } }`. When `include_ini_file=true` **and** `permissions.server_info.php_ini_file_read=true`, also returns `ini_file: { file, line_count, redacted_lines, content }`; sensitive lines (`password`, `secret`, `token`, `api_key`, `auth`, `credential`, `private_key`, `ssl_cert`, …) are replaced with `key = [redacted]`. No agent-supplied path is ever accepted. |
+| `server_check_capabilities` | `general` | `{ php_version, operating_system, web_server, capabilities, functions, limitations }`. Function map reports shell/process function availability as booleans via reflection only. |
+| `server_get_database_info` | `database_info` | `{ module_enabled, databases: [{ name, status, ... }] }` for configured connections. When the database module is disabled, each entry is `status: "skipped"` with a note and no connection is attempted; when enabled, returns curated fields (`driver`, `engine`, `version`, `active_database`, `charset`, `collation`, `server_timezone`, `connection_status`) and sanitized errors — never credentials. |
+
 ### Argument validation and unknown arguments
 
 Every tool schema declares `additionalProperties: false`. The `Input` helpers also reject unknown argument keys at runtime (tool-level `isError: true`), so clients never silently pass through fields the tool does not understand. Common argument errors:
@@ -729,7 +832,9 @@ Every tool schema declares `additionalProperties: false`. The `Input` helpers al
 
 ### Tool visibility by effective scopes
 
-Effective scopes = `token scopes ∩ permissions.*`. A tool is visible only when all of its required scopes are effective.
+Effective scopes = `token scopes ∩ permissions.*` (and the module registration switches). A tool is visible only when all of its required scopes are effective.
+
+Filesystem scopes (with default permissions):
 
 | Effective scopes | Visible tools |
 |---|---|
@@ -737,6 +842,20 @@ Effective scopes = `token scopes ∩ permissions.*`. A tool is visible only when
 | `read`, `write` | 25 (14 read + 11 write) |
 | `read`, `write`, `delete` | 27 (+2 delete) |
 | `read`, `write`, `archive` | 28 (14 + 11 + `zip_create`/`zip_add`/`zip_extract`) |
-| `read`, `write`, `delete`, `archive` | 31 (all) |
+| `read`, `write`, `delete`, `archive` | 31 (all filesystem tools) |
 
 `delete_archive` needs `delete` **and** `archive`, so it is only visible in the full four-scope case.
+
+Module scopes are additive and independent of the filesystem scopes (cumulative counts, starting from zero database tools):
+
+| Effective scopes | Additional visible tools |
+|---|---|
+| `db_read` | 20 (13 discovery + 5 query/record + `db_confirm_operation`, `db_cancel_operation`) |
+| `+ db_write` | 22 (`db_insert_record`, `db_update_record`) |
+| `+ db_delete` | 24 (`db_delete_record`, `db_truncate_table`) |
+| `+ db_schema` | 26 (`db_create_table`, `db_alter_table`) |
+| `+ db_export` | 29 (`db_export_table`, `db_export_database`, `db_get_export_status`) |
+| `+ db_drop` | 30 (`db_drop_table`) |
+| `server_info` | 6 diagnostics tools (registered by default; `modules.server_info=false` removes them) |
+
+With all filesystem scopes, all six `db_*` scopes, and `server_info` effective, `tools/list` returns **67 tools** (31 + 30 + 6). `db_execute_query` is declared with only `db_read`; write/destructive statements it receives are additionally checked for the matching capability at execution time and require confirmation.

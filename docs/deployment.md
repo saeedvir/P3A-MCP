@@ -26,8 +26,8 @@ chmod 755 /home/USERNAME/p3a/bin/assistant.php
 chmod 600 /home/USERNAME/p3a/.assistant-config
 
 # Runtime directories: writable by the PHP user
-mkdir -p /home/USERNAME/p3a/storage/cache /home/USERNAME/p3a/storage/logs
-chmod 750 /home/USERNAME/p3a/storage /home/USERNAME/p3a/storage/cache /home/USERNAME/p3a/storage/logs
+mkdir -p /home/USERNAME/p3a/storage/cache /home/USERNAME/p3a/storage/logs /home/USERNAME/p3a/storage/exports
+chmod 750 /home/USERNAME/p3a/storage /home/USERNAME/p3a/storage/cache /home/USERNAME/p3a/storage/logs /home/USERNAME/p3a/storage/exports
 
 # Workspace: writable by the PHP user, private
 mkdir -p /home/USERNAME/private/assistant-workspace
@@ -56,9 +56,17 @@ Edit `.assistant-config`:
 php bin/assistant.php token:generate --id=primary-agent --scopes=read,write --json
 ```
 
-3. Review `permissions` (example: `read` + `write`, `delete` and `archive` disabled) and `security.require_https` (`true` in production).
+3. Review `permissions` (example: `read` + `write`, `delete` and `archive` disabled), nested `permissions.database.*` / `permissions.server_info.*` switches, and `security.require_https` (`true` in production).
 4. Optionally set `security.allowed_hosts` to `["assistant.example.com"]` once you know the exact host clients will use.
 5. Keep `${ENV:...}` placeholders in mind: the web server/PHP-FPM environment and the CLI environment must define those variables if you use them.
+6. **Optional database module:** leave `modules.database=false` / `database.enabled=false` (the example default) if unused. To enable it:
+   - Confirm `ext-pdo` plus `pdo_mysql`/`pdo_mariadb` and/or `pdo_sqlite` are loaded (cPanel → Select PHP Version → Extensions, or install `php8.3-mysql`/`php8.3-sqlite3`); `doctor` checks this.
+   - Set `modules.database=true`, `database.enabled=true` and define least-privilege `database.connections.<name>` entries (allowlisted names; `driver` one of `mysql`, `maria`, `sqlite`). Provide username/password through `${ENV:ASSISTANT_DB_USER}` / `${ENV:ASSISTANT_DB_PASSWORD}` in the web/PHP-FPM environment (not committed to the config, and never returned by tools or logs).
+   - Set `database.secret` to a long random value (for example via `${ENV:ASSISTANT_DB_SECRET}`). It signs pending confirmation records; without it a key derived from token hashes and the cache path is used.
+   - Make sure `database.export_directory` (default `storage/exports`, resolved from the project root, or an absolute path outside the web root) is creatable/writable by the PHP user. Exports are never served over HTTP.
+   - Pending confirmations live under `storage/cache/dbconfirmations/` (protected and **not** served); no extra directory is needed.
+   - Use least-privilege database accounts at the server level too: the SQL classifier is a pre-filter, not a substitute for database grants. Start with a `readonly` connection and `db_read` tokens, and grant `db_write`/`db_delete`/`db_schema`/`db_export`/`db_drop` only as needed (`permissions.database.drop` and per-connection `drop` default to `false`). Prefer a dedicated token for destructive operations; `database.require_confirmation_for_destructive=true` keeps write-class `db_execute_query` statements confirmation-gated and destructive statements always require confirmation.
+   - No MySQL/MariaDB client binary is needed on the host: the module uses PDO only (supports TCP and local socket/host as configured; no shell tools).
 
 Validate:
 
@@ -67,7 +75,7 @@ php bin/assistant.php doctor
 php bin/assistant.php tools:list
 ```
 
-`doctor` must exit 0. A `[WARN] security.https: HTTPS is NOT required` entry means `require_https` is `false` — acceptable only for local development. A `[WARN] permissions.token-coverage` entry means one or more `permissions.*` are enabled but no token's scopes can satisfy them; tools requiring the missing scope stay hidden for every token. Add the scope to a token (re-issuing the token entry in `auth.tokens`) or disable the permission.
+`doctor` must exit 0. A `[WARN] security.https: HTTPS is NOT required` entry means `require_https` is `false` — acceptable only for local development. A `[WARN] permissions.token-coverage` entry means one or more `permissions.*` (including enabled `permissions.database.*` scopes) are enabled but no token's scopes can satisfy them; tools requiring the missing scope stay hidden for every token. Add the scope to a token (re-issuing the token entry in `auth.tokens`) or disable the permission. When the database module is enabled, `doctor` also reports `database.connections` (enabled count, read-only count, default and missing PDO drivers), `database.export_directory`, `database.secret` (a recommended warning when empty), `database.confirmations` (TTL/cache path) and `database.permissions`; `module.server_info` summarises diagnostics settings.
 
 ## 3. Web server configuration
 
@@ -228,7 +236,7 @@ Expected results:
 
 - `/health` → `200` JSON with `"status":"ok"`, `"workspace_readable":true`.
 - `server/discover` → `200` with `result.resultType: "complete"` and `result.supportedVersions` containing `"2026-07-28"`.
-- `tools/list` → number of tools matches the effective scopes (for example 25 for `read`+`write` with default permissions).
+- `tools/list` → number of tools matches the effective scopes (for example 25 for `read`+`write` with default permissions; add database/diagnostics scopes for `db_*` / `server_*` tools as modules allow).
 - `read_file` → `result.isError: false` and a `structuredContent.content` string.
 
 Legacy clients (those that do not send the modern headers) start with `initialize`:
@@ -309,5 +317,10 @@ The server has no built-in backup or trash. Before enabling `delete`/mutation to
 | `tools/list` or `tools/call` shows fewer tools than expected | Tools are hidden unless all required scopes are in both the token scopes and `permissions.*`. E.g. `delete` tools need token `delete` and `permissions.delete=true`; `zip_create` needs token `write`+`archive` and `permissions.archive=true`. |
 | Log files are empty | `logging.enabled=false`, `logging.level` filters the events, or the log directory is not writable. `mcp.request` events are `debug` level, so an `info` threshold hides them by design. |
 | `doctor` reports `workspace.writable` false | PHP user cannot write to `workspace.root`. Fix ownership/permissions or point `workspace.root` to a writable directory. |
+| `doctor` fails `database.connections` | Database module is enabled (`modules.database=true` and `database.enabled=true`) but no connection is enabled, or a required PDO driver (`pdo_mysql`/`pdo_sqlite`) is missing. Enable a connection and install the PHP extension. |
+| `db_test_connection` or any `db_*` tool reports "Connection ... is not configured" / unknown tool | Only names under `database.connections` are addressable; `db_*` tools are also hidden unless the token has the matching `db_*` scopes, the module is enabled and `permissions.database.*` allows the capability. |
+| `db_confirm_operation` reports expired / invalid / unknown operation | Confirmation records are single-use and time-limited (`database.confirmation_ttl_seconds`, default 300 s); a rejected attempt burns the record. Re-run the destructive tool, show the new preview and obtain fresh approval. Confirmations are also bound to the token that prepared them. |
+| `server_get_php_config` omits `ini_file` | Raw php.ini content is only returned when the request sets `include_ini_file=true` and `permissions.server_info.php_ini_file_read=true`; sensitive lines are redacted. |
+| `database.export_directory` not writable | Create the directory/chown it for the PHP user or set `database.export_directory` to a writable path outside the web root. |
 | OpenCode shows `failed: Invalid result for tools/list` | The client expects modern `tools/list` fields (`ttlMs`, `cacheScope`, `resultType`). Confirm the deployed code includes the current `McpServer` and clear/restart the OpenCode background service (`opencode service restart`) so cached failures are dropped. |
 | OpenCode cannot connect on localhost | If OpenCode's background service runs in a different network context, bind the dev server to `0.0.0.0` and use the LAN IP URL in `opencode.json`. |

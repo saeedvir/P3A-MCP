@@ -37,18 +37,28 @@ HTTPS enforcement (`security.require_https=true`, the default) rejects any `/mcp
 
 Authorization is the intersection of two independent layers:
 
-1. **Token scopes** (`auth.tokens[].scopes`), a subset of `read`, `write`, `delete`, `archive`.
-2. **Server-wide capability switches** (`permissions.read`, `write`, `delete`, `archive`). `permissions.read` must stay `true`. Other permissions default to `true` if omitted, but the example config deliberately disables `delete` and `archive`.
+1. **Token scopes** (`auth.tokens[].scopes`), a subset of `read`, `write`, `delete`, `archive`, `db_read`, `db_write`, `db_delete`, `db_schema`, `db_export`, `db_drop`, `server_info`.
+2. **Server-wide capability switches** (`permissions.read`, `write`, `delete`, `archive`, nested `permissions.database.*`, `permissions.server_info.*`). `permissions.read` must stay `true`. Other filesystem permissions default to `true` if omitted, but the example config deliberately disables `delete` and `archive`, and `permissions.database.drop` defaults to `false`.
+3. **Module switches** (`modules.database`, `database.enabled`, `modules.server_info`) and, for the database module, per-connection grants/read-only flags (`database.connections.<name>.permissions.*`, `readonly`), plus the global `permissions.database.readonly` override.
 
-`Authorization::effectiveScopes()` computes the allowed scopes in the order `read`, `write`, `delete`, `archive`. Each tool declares all scopes it needs:
+`Authorization::effectiveScopes()` computes the allowed scopes; module scopes are included only while their module is enabled. Each tool declares all scopes it needs:
 
 | Tool group | Required scopes |
 |---|---|
-| Read tools (read, list, tree, stats, find, search, `zip_list`, `zip_inspect`) | `read` |
+| Filesystem read tools (read, list, tree, stats, find, search, `zip_list`, `zip_inspect`) | `read` |
 | Create/edit/mutation tools and `set_permissions` | `write` |
 | `delete_file`, `delete_directory` | `delete` |
 | `zip_create`, `zip_add`, `zip_extract` | `write` + `archive` |
 | `delete_archive` | `delete` + `archive` |
+| Database discovery, query/record reads, `db_confirm_operation`, `db_cancel_operation` | `db_read` |
+| `db_insert_record`, `db_update_record` | `db_write` |
+| `db_delete_record`, `db_truncate_table` | `db_delete` |
+| `db_create_table`, `db_alter_table` | `db_schema` |
+| `db_drop_table` | `db_drop` |
+| `db_export_table`, `db_export_database`, `db_get_export_status` | `db_export` |
+| Server diagnostics (`server_*`) | `server_info` (+ the matching `permissions.server_info.*` switch) |
+
+`db_execute_query` is declared with `db_read` only; write and destructive statements it receives are additionally checked at execution time for `db_write`/`db_schema`/`db_delete`/`db_drop` and routed through two-phase confirmation, and `db_confirm_operation` re-validates the stored operation's capability before executing it.
 
 Consequences:
 
@@ -57,6 +67,28 @@ Consequences:
 - Service-level checks (`Authorization::assertAllowed`) also guard operations where relevant, so a tool gap cannot silently bypass the permission switches.
 
 Recommended scoping: give each agent the smallest set of scopes it needs; keep `permissions.delete=false` and `permissions.archive=false` unless archive/delete workflows are actually required; rotate tokens by issuing a new token id and removing the old one.
+
+## Database module security
+
+The database module is **disabled by default** (`modules.database=false`, `database.enabled=false`) and registers no tools and opens no connections while off.
+
+- **Allowlisted connections only.** Connection names are validated against `database.connections`; agents cannot supply hosts, ports, DSNs, usernames or passwords. Each connection has its own driver (`mysql`, `maria`, `sqlite`), timeout, read-only flag and per-connection capability grants (`connect`, `read`, `write`, `insert`, `update`, `delete`, `schema`, `drop`, `export`).
+- **Layered permissions.** Every database operation passes `DatabaseManager::requireCapability()`: module switch → token scope → `permissions.database.*` (including global `readonly`) → connection grant → connection/global read-only overrides (mutations only). `permissions.database.drop` and per-connection `drop` default to `false`.
+- **Prepared statements only.** Values are bound through native prepared statements (`ATTR_EMULATE_PREPARES=false`); identifiers (table/column names) come from validated allow-patterns and are quoted, never taken verbatim from free-form input. The structured record/DDL tools never accept raw SQL in `where`, `values`, `order_by` or column definitions.
+- **Single-statement SQL.** `QueryClassifier` rejects multiple statements outside quoted strings/comments; `db_execute_query` read paths accept only `SELECT`/`SHOW`/`DESCRIBE`/`EXPLAIN` in `QueryExecutor`. This is a defense-in-depth pre-filter, not the only boundary: the configured database account's own grants are the final authority on what SQL can do. Use least-privilege database accounts.
+- **Result/export bounds.** Rows are capped (`database.max_result_rows`), payloads capped (`database.max_result_bytes`, with `truncated` reported), cells clipped to 4000 characters, binary cells base64-encoded. Exports stream in bounded chunks, are capped at `database.max_export_size` (partial file deleted on overflow), require `db_export` + `permissions.database.export` + connection `export`, and are written to `database.export_directory` (default `storage/exports/`), outside the agent workspace and not web-served.
+- **Two-phase confirmation for destructive work.** `db_delete_record`, `db_truncate_table`, `db_drop_table`, destructive `db_create_table` (`drop_if_exists`) / `db_alter_table` (`drop_columns`), and destructive/write-class `db_execute_query` statements never execute inline. They return a frozen preview plus `operation_id` and `challenge`. `db_confirm_operation` requires explicit human approval, verifies the record was created by the same token, is not expired (`database.confirmation_ttl_seconds`), and matches its HMAC-SHA256 signature over `operation_id|challenge|operation` keyed by `database.secret` (or a derived fallback key when empty), deletes the record before executing (single-use), and re-checks every permission layer. A wrong challenge, foreign token, tampered record, expiry, or replay all fail and burn the pending record. Pending records live under `storage.cache_directory/dbconfirmations/` and are inaccessible to filesystem tools.
+- **Credential hygiene.** Passwords/usernames are never returned by tools, summaries, logs or error messages; PDO errors are sanitized (`user '[redacted]'`, `password=[redacted]`) and truncated. `server_get_database_info` returns only curated fields and skips probing when the module is off. Set `database.secret` explicitly (for example via `${ENV:ASSISTANT_DB_SECRET}`) in production so confirmation HMAC keys do not depend on token hashes or the cache path.
+- **No shell.** Connections, metadata, inspection, querying and export use PDO only; no `mysql`/`mysqldump`/`sqlite3` binaries are invoked.
+
+## Server diagnostics module security
+
+- Tools are read-only (`readOnlyHint: true`) and gated by the `server_info` scope, `modules.server_info`, `permissions.server_info.enabled` and the per-capability switch.
+- Detection uses PHP runtime constants and reflection only (`phpversion`, `php_sapi_name`, `extension_loaded`, `function_exists`, `php_uname`), never `phpinfo()`, shell commands or process execution; capability probes never invoke the shell functions they report on.
+- Web-server identification uses server variables (`SERVER_SOFTWARE`, `GATEWAY_INTERFACE`), never client-supplied HTTP headers; unknown setups are reported as `unknown` with confidence `none`.
+- `server_get_info` hides the hostname (`null` with a note) unless `permissions.server_info.hostname=true`.
+- `server_get_php_config` reads only the php.ini file PHP itself reports (`php_ini_loaded_file()`), never an agent-supplied path; raw file contents are returned only when the request sets `include_ini_file=true` **and** `permissions.server_info.php_ini_file_read=true` (default `false`), and sensitive lines matching password/secret/token/auth/credential/private-key/certificate patterns are replaced with `key = [redacted]` even then.
+- `server_get_database_info` never opens a connection when the database module is disabled (`status: "skipped"`), and strips credentials from any error text.
 
 ## Workspace isolation and path handling
 
@@ -117,6 +149,8 @@ What is recorded:
 - `mcp.request` (debug): method, era, protocol version, token id, trace id — no arguments, no body.
 - `tool.call` (info on success, warning on failure): tool name, redacted argument summary, `ok`, duration, token id, client summary (user-agent truncated to 200 chars, IP), request id, session id, and a truncated error message on failure.
 - `file.mutation` (info): mutating tool name, target path relative to the workspace, token id, client, request id.
+- Database audit events (`audit.log`): `db.connection.opened`, `db.query` (kind, rows, truncation, duration — no SQL text), `db.mutation` (action, connection, table, affected rows), `db.export` (table, format, rows, size), `db.confirmation.created`, `db.confirmation.executed`, `db.confirmation.rejected` (reason). SQL text, bound parameters and confirmation challenges are never logged.
+- Diagnostics tool calls are recorded through the standard `tool.call` event (arguments contain at most directive names or the `include_ini_file` flag; php.ini contents and results are never logged).
 - `session.created` / `session.terminated` (info): token id, session id, protocol version, time, client.
 - `auth.failure`, `security.violation`, `http.rejected`, `mcp.internal_error`, `tool.internal_error`, `http.unhandled_exception`: failure diagnostics.
 
@@ -127,7 +161,7 @@ What is never recorded:
 
 Redaction mechanics:
 
-1. `AuditLogger::summarizeArguments()` inspects up to 12 top-level arguments (recursively to depth 2). Keys matching sensitive names (`content`, `new_content`, `old_text`, `new_text`, `replacement`, `search`, `replace`, `data`, `text`, `token`, `password`, `secret`, `authorization`, `source`, `body`, `patch`) are replaced with `[redacted N bytes]` (or the value type). Other strings are truncated to 160 characters.
+1. `AuditLogger::summarizeArguments()` inspects up to 12 top-level arguments (recursively to depth 2). Keys matching sensitive names (`content`, `new_content`, `old_text`, `new_text`, `replacement`, `search`, `replace`, `data`, `text`, `token`, `password`, `secret`, `authorization`, `source`, `body`, `patch`, `params`, `values`, `where`, `filters`, `sql`, `statement`, `challenge`) are replaced with `[redacted N bytes]` (or the value type). Other strings are truncated to 160 characters.
 2. `Logger::redact()` recurses through context arrays. String keys matching `/token(?!_id)|authorization|password|secret|content|body/i` are replaced with `[redacted]` (already-summarized `[redacted N bytes]` values are preserved so the audit detail above is visible). Any string value has `Bearer <credential>` substrings replaced with `Bearer [redacted]` and is clipped to 500 characters plus an ellipsis. The `token(?!_id)` lookahead keeps the useful non-secret `token_id` field readable while redacting `token` and `token_sha256`-like keys.
 
 Limitations to understand:
@@ -162,7 +196,9 @@ Limitations to understand:
 - [ ] `security.require_https=true`; HTTPS configured and verified.
 - [ ] `security.allowed_hosts` set to the real hostname(s) if the endpoint is exposed beyond localhost.
 - [ ] `mcp.allowed_origins` set only if browser clients are expected; otherwise leave empty and note that any `Origin` header is then rejected.
-- [ ] `permissions.delete=false`, `permissions.archive=false` unless needed; tokens scoped to the minimum required scopes.
+- [ ] `permissions.delete=false`, `permissions.archive=false` unless needed; tokens scoped to the minimum required scopes. Review nested `permissions.database.*` / `permissions.server_info.*` switches (keep `drop=false`, `readonly=true` for read-only agents, `php_ini_file_read=false`, `hostname=false`).
+- [ ] If the database module is enabled: connection allowlist contains only required databases, accounts are least-privilege, `database.secret` is set via `${ENV:...}`, and `database.export_directory` is writable but outside the web root/workspace and protected.
+- [ ] `server_*` tools return host details/PHP config only to tokens that truly need diagnostics; remove the `server_info` scope from other tokens.
 - [ ] `rate_limit.enabled=true` with limits appropriate to the client's request patterns.
 - [ ] Document root points at `public/`; `storage/`, `.assistant-config` and source files are not web-accessible.
 - [ ] `storage/` and workspace owned by the PHP user with least-privilege permissions; logs monitored/backed up as needed.
@@ -182,4 +218,6 @@ Limitations to understand:
 - **Binary files cannot be read or written by the text tools** — the server rejects non-UTF-8 content and NUL bytes by design. Archives are handled only as ZIP files via the dedicated ZIP tools.
 - **No SSE/streaming responses**; responses are single JSON documents. Very large outputs are bounded by configured limits and pagination.
 - **`auth.success` is not recorded.** Audit logs cover authentication failures and subsequent authenticated activity (`tool.call`, `session.created`, etc.), not a separate success event for every request.
-- **No database module in v1** (see [architecture.md](architecture.md#future-database-module-extension-path)).
+- **Database module limitations.** SQL classification is a lexical pre-filter (leading keyword + top-level semicolon counting) layered with read-only statement checks in `QueryExecutor`; it is not a full SQL parser, so least-privilege database accounts are required. Every `db_execute_query` call carries exactly one statement; prepared confirmation operations replay only the frozen statement list stored in the HMAC-signed record. SQLite has no PDO-level per-query timeout interrupt, so `database.max_query_execution_time` is applied as a session cap on MySQL/MariaDB where supported. Confirmation records rely on `database.secret` (set it explicitly) and the cache directory being protected; there is no cross-host confirmation state store.
+- **Diagnostics limitations.** Web-server identification is limited to `SERVER_SOFTWARE`/SAPI and degrades to `unknown` under CLI, proxied or hardened hosting. php.ini redaction is line-pattern based (sensitive-looking assignments), not a DLP system; values in included files or non-matching keys are not redacted beyond the configured rules. Process/runtime metrics (CPU, load, disk, systemd, etc.) are intentionally not collected because no shell/OS-specific APIs are used.
+- **Database module registers no tools while disabled.** When `modules.database=false` or `database.enabled=false`, no `db_*` tools exist and `server_get_database_info` reports `skipped`; enabling the module requires `pdo_mysql`/`pdo_sqlite` and valid allowlisted connections.

@@ -62,6 +62,14 @@ class RateLimitException extends SecurityException
     }
 }
 
+class DatabaseException extends AssistantException
+{
+}
+
+class ConfirmationException extends ToolException
+{
+}
+
 class HttpException extends AssistantException
 {
     /**

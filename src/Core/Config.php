@@ -13,8 +13,10 @@ use Assistant\Exception\ConfigException;
 final class Config
 {
     private const KNOWN_VERSIONS = ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26'];
-    private const SCOPES = ['read', 'write', 'delete', 'archive'];
+    private const SCOPES = ['read', 'write', 'delete', 'archive', 'db_read', 'db_write', 'db_delete', 'db_schema', 'db_export', 'db_drop', 'server_info'];
     private const LOG_LEVELS = ['debug', 'info', 'warning', 'error'];
+    private const DB_DRIVERS = ['mysql', 'maria', 'sqlite'];
+    private const DB_CONNECTION_PERMISSIONS = ['connect', 'read', 'write', 'insert', 'update', 'delete', 'schema', 'drop', 'export'];
 
     /** @var array<string, mixed> */
     private array $data;
@@ -197,7 +199,9 @@ final class Config
                     $i
                 ));
             }
-            $scopes = $token['scopes'] ?? self::SCOPES;
+            // Omitted scopes default to the four filesystem scopes (v1 behavior) so a
+            // token never gains database or diagnostics capabilities implicitly.
+            $scopes = $token['scopes'] ?? ['read', 'write', 'delete', 'archive'];
             if (!is_array($scopes) || !array_is_list($scopes) || $scopes === []) {
                 throw new ConfigException(sprintf('auth.tokens[%d].scopes must be a non-empty array.', $i));
             }
@@ -213,12 +217,40 @@ final class Config
         // permissions
         $perm = self::section($raw, 'permissions', false);
         $permissions = [];
-        foreach (self::SCOPES as $scope) {
+        foreach (['read', 'write', 'delete', 'archive'] as $scope) {
             $permissions[$scope] = self::bool($perm, $scope, true, 'permissions.' . $scope);
         }
         if ($permissions['read'] !== true) {
             throw new ConfigException('permissions.read must remain enabled.');
         }
+
+        // permissions.database (module-level capability switches + confirmation policy)
+        $dbPerms = self::section($perm, 'database', false);
+        $dbReadonly = self::bool($dbPerms, 'readonly', false, 'permissions.database.readonly');
+        $permissions['database'] = [
+            'enabled' => self::bool($dbPerms, 'enabled', true, 'permissions.database.enabled'),
+            'read' => self::bool($dbPerms, 'read', true, 'permissions.database.read'),
+            'write' => self::bool($dbPerms, 'write', true, 'permissions.database.write') && !$dbReadonly,
+            'delete' => self::bool($dbPerms, 'delete', true, 'permissions.database.delete') && !$dbReadonly,
+            'schema' => self::bool($dbPerms, 'schema', true, 'permissions.database.schema') && !$dbReadonly,
+            'drop' => self::bool($dbPerms, 'drop', false, 'permissions.database.drop') && !$dbReadonly,
+            'export' => self::bool($dbPerms, 'export', true, 'permissions.database.export') && !$dbReadonly,
+            'readonly' => $dbReadonly,
+            'require_confirmation_for_destructive' => self::bool($dbPerms, 'require_confirmation_for_destructive', true, 'permissions.database.require_confirmation_for_destructive'),
+        ];
+
+        // permissions.server_info (diagnostics capability switches)
+        $siPerms = self::section($perm, 'server_info', false);
+        $permissions['server_info'] = [
+            'enabled' => self::bool($siPerms, 'enabled', true, 'permissions.server_info.enabled'),
+            'general' => self::bool($siPerms, 'general', true, 'permissions.server_info.general'),
+            'web_server_info' => self::bool($siPerms, 'web_server_info', true, 'permissions.server_info.web_server_info'),
+            'php_info' => self::bool($siPerms, 'php_info', true, 'permissions.server_info.php_info'),
+            'php_config' => self::bool($siPerms, 'php_config', true, 'permissions.server_info.php_config'),
+            'php_ini_file_read' => self::bool($siPerms, 'php_ini_file_read', false, 'permissions.server_info.php_ini_file_read'),
+            'database_info' => self::bool($siPerms, 'database_info', true, 'permissions.server_info.database_info'),
+            'hostname' => self::bool($siPerms, 'hostname', false, 'permissions.server_info.hostname'),
+        ];
 
         // workspace
         $workspace = self::section($raw, 'workspace', true);
@@ -333,6 +365,38 @@ final class Config
             'compression_level' => self::int($archive, 'compression_level', 6, 0, 9, 'archive.compression_level'),
         ];
 
+        // database
+        $db = self::section($raw, 'database', false);
+        $databaseOut = [
+            'enabled' => self::bool($db, 'enabled', false, 'database.enabled'),
+            'default_connection' => self::string($db, 'default_connection', 'default', 1, 64, 'database.default_connection'),
+            'require_confirmation_for_destructive' => self::bool($db, 'require_confirmation_for_destructive', true, 'database.require_confirmation_for_destructive'),
+            'max_query_execution_time' => self::int($db, 'max_query_execution_time', 15, 1, 600, 'database.max_query_execution_time'),
+            'max_result_rows' => self::int($db, 'max_result_rows', 500, 1, 100_000, 'database.max_result_rows'),
+            'max_result_bytes' => self::int($db, 'max_result_bytes', 1_048_576, 1024, 10_485_760, 'database.max_result_bytes'),
+            'max_export_size' => self::int($db, 'max_export_size', 52_428_800, 1024, 4_294_967_296, 'database.max_export_size'),
+            'confirmation_ttl_seconds' => self::int($db, 'confirmation_ttl_seconds', 300, 30, 86_400, 'database.confirmation_ttl_seconds'),
+            'secret' => self::string($db, 'secret', '', 0, 4096, 'database.secret'),
+            'connections' => self::databaseConnections($db['connections'] ?? [], self::string($db, 'default_connection', 'default', 1, 64, 'x')),
+        ];
+        $exportDirRaw = self::string($db, 'export_directory', 'storage/exports', 1, 255, 'database.export_directory');
+        $databaseOut['export_directory'] = self::resolveProjectPath($exportDirRaw, $projectRoot);
+
+        // modules (reserved; only database / server_info are acted on, the rest is passed through)
+        $modules = $raw['modules'] ?? [];
+        if (!is_array($modules)) {
+            throw new ConfigException('modules must be a JSON object.');
+        }
+        $modulesOut = [];
+        $modulesOut['database'] = self::bool($modules, 'database', false, 'modules.database');
+        $modulesOut['server_info'] = self::bool($modules, 'server_info', true, 'modules.server_info');
+        // preserve any other module entries verbatim for forward compatibility
+        foreach ($modules as $k => $v) {
+            if (!in_array($k, ['database', 'server_info'], true)) {
+                $modulesOut[$k] = $v;
+            }
+        }
+
         // rate limit
         $rate = self::section($raw, 'rate_limit', false);
         $rateOut = [
@@ -369,9 +433,10 @@ final class Config
             'exclude' => $excludeOut,
             'security' => $securityOut,
             'archive' => $archiveOut,
+            'database' => $databaseOut,
             'rate_limit' => $rateOut,
             'diagnostics' => $diagOut,
-            'modules' => $modules,
+            'modules' => $modulesOut,
             '_meta' => ['config_path' => $configPath, 'project_root' => $projectRoot],
         ];
     }
@@ -423,6 +488,15 @@ final class Config
                 'enabled' => $this->data['logging']['enabled'],
                 'level' => $this->data['logging']['level'],
                 'directory' => $this->data['logging']['directory'],
+            ],
+            'modules' => $this->data['modules'],
+            'database' => [
+                'enabled' => $this->data['database']['enabled'],
+                'default_connection' => $this->data['database']['default_connection'],
+                'connections' => array_map(
+                    static fn (array $c): array => ['driver' => $c['driver'], 'enabled' => $c['enabled'], 'readonly' => $c['readonly']],
+                    array_values($this->data['database']['connections'])
+                ),
             ],
             'rate_limit' => $this->data['rate_limit'],
             'security' => [
@@ -477,6 +551,72 @@ final class Config
             throw new ConfigException(sprintf('%s must be a boolean.', $label));
         }
         return $value;
+    }
+
+    /**
+     * Validate the database.connections object. Connection names are the allowlist; only these
+     * connections can ever be used. Values keep their raw (env-interpolated) form so that
+     * credentials are read lazily at connection time and never serialized into safe summaries.
+     *
+     * @param array<string, mixed> $raw
+     * @return array<string, array<string, mixed>>
+     */
+    private static function databaseConnections(array $raw, string $defaultConnection): array
+    {
+        if ($raw === []) {
+            return [];
+        }
+        if (array_is_list($raw)) {
+            throw new ConfigException('database.connections must be a JSON object keyed by connection name.');
+        }
+        $out = [];
+        foreach ($raw as $name => $conn) {
+            if (!preg_match('/^[A-Za-z0-9_-]{1,64}$/', (string) $name) === 1) {
+                throw new ConfigException(sprintf('database.connections key "%s" is an invalid connection name.', $name));
+            }
+            if (!is_array($conn) || array_is_list($conn)) {
+                throw new ConfigException(sprintf('database.connections.%s must be an object.', $name));
+            }
+            $driver = self::string($conn, 'driver', '', 1, 32, sprintf('database.connections.%s.driver', $name));
+            if (!in_array($driver, self::DB_DRIVERS, true)) {
+                throw new ConfigException(sprintf('database.connections.%s.driver must be one of: %s.', $name, implode(', ', self::DB_DRIVERS)));
+            }
+            $host = self::string($conn, 'host', 'localhost', 0, 255, sprintf('database.connections.%s.host', $name));
+            $port = self::int($conn, 'port', 3306, 0, 65535, sprintf('database.connections.%s.port', $name));
+            $database = self::string($conn, 'database', '', 0, 255, sprintf('database.connections.%s.database', $name));
+            $username = self::string($conn, 'username', '', 0, 255, sprintf('database.connections.%s.username', $name));
+            $password = self::string($conn, 'password', '', 0, 4096, sprintf('database.connections.%s.password', $name));
+            $charset = self::string($conn, 'charset', 'utf8mb4', 0, 64, sprintf('database.connections.%s.charset', $name));
+            $dsn = self::string($conn, 'dsn', '', 0, 1024, sprintf('database.connections.%s.dsn', $name));
+
+            $perms = self::section($conn, 'permissions', false);
+            $connPerms = ['connect' => true, 'read' => true, 'write' => true, 'insert' => true, 'update' => true, 'delete' => true, 'schema' => true, 'drop' => false, 'export' => true];
+            foreach (self::DB_CONNECTION_PERMISSIONS as $p) {
+                $connPerms[$p] = self::bool($perms, $p, $connPerms[$p], sprintf('database.connections.%s.permissions.%s', $name, $p));
+            }
+
+            $out[$name] = [
+                'driver' => $driver,
+                'host' => $host,
+                'port' => $port,
+                'database' => $database,
+                'username' => $username,
+                'password' => $password, // kept out of safeSummary / logs
+                'charset' => $charset,
+                'dsn' => $dsn,
+                'enabled' => self::bool($conn, 'enabled', true, sprintf('database.connections.%s.enabled', $name)),
+                'readonly' => self::bool($conn, 'readonly', false, sprintf('database.connections.%s.readonly', $name)),
+                'timeout_seconds' => self::int($conn, 'timeout_seconds', 0, 0, 600, sprintf('database.connections.%s.timeout_seconds', $name)),
+                'permissions' => $connPerms,
+            ];
+        }
+
+        if ($out !== [] && !array_key_exists($defaultConnection, $out)) {
+            // default_connection pointing at a non-existent connection is a configuration mistake.
+            throw new ConfigException(sprintf('database.default_connection "%s" is not one of the configured connections.', $defaultConnection));
+        }
+
+        return $out;
     }
 
     /** @return list<string> */
