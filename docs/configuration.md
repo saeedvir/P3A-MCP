@@ -57,7 +57,7 @@ All keys are optional unless marked **required**. Defaults shown are what the se
 
 | Key | Type | Default | Constraints / notes |
 |---|---|---|---|
-| `name` | string | `"PHP AI Assistant"` | 1–100 bytes. Shown in `serverInfo`, `/health`, `/`. |
+| `name` | string | `"P3A - PHP AI Assistant MCP"` | 1–100 bytes. Shown in `serverInfo`, `/health`, `/`. |
 | `version` | string | `"1.0.0"` | 1–32 bytes. Informational. |
 | `environment` | string | `"production"` | 1–32 bytes. Informational label. |
 | `debug` | boolean | `false` | Reserved; the server never includes stack traces in HTTP responses. |
@@ -391,3 +391,7 @@ Invalid configuration fails closed before any request is served:
 - Saves from `/config-mcp` are validated through the same `Config::load()` rules on a temporary file in the configuration directory before the real file is replaced. Invalid JSON, invalid keys (`admin.password_hash`, `mcp.max_request_bytes`, paths, required sections) or unwritable paths are rejected with HTTP `422` / an error page, and the existing configuration file is left unchanged.
 
 Run `php bin/assistant.php doctor --config=<path>` to see detailed check results, including recommended-extension warnings, the HTTPS warning when `require_https=false`, and the administrator-password warning while the default `admin` / `admin` login is active.
+
+---
+
+**P3A - PHP AI Assistant MCP** · Developed by [Azaran-code.ir](https://azaran-code.ir) · [GitHub repository](https://github.com/saeedvir/P3A-MCP)

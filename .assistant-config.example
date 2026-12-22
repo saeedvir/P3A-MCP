@@ -1,6 +1,6 @@
 {
   "app": {
-    "name": "PHP AI Assistant",
+    "name": "P3A - PHP AI Assistant MCP",
     "version": "1.0.0",
     "environment": "production",
     "debug": false,

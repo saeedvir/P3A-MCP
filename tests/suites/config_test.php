@@ -350,7 +350,7 @@ return [
         $path = $env->root . '/example-copy.json';
         file_put_contents($path, json_encode($example, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
         $config = Config::load($path, $env->root);
-        Assert::same('PHP AI Assistant', $config->get('app.name'));
+        Assert::same('P3A - PHP AI Assistant MCP', $config->get('app.name'));
         Assert::same($env->workspace, $config->get('workspace.root'));
     },
 ];

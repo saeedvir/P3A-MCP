@@ -4,7 +4,9 @@
 declare(strict_types=1);
 
 /**
- * CLI utility for the PHP AI Assistant MCP server.
+ * CLI utility for the P3A - PHP AI Assistant MCP server.
+ * Developed by Azaran-code.ir (https://azaran-code.ir)
+ * Repository: https://github.com/saeedvir/P3A-MCP
  * Commands: token:generate, doctor, tools:list, logs:prune, help
  */
 
@@ -67,7 +69,7 @@ function assertAllowedOptions(array $options, array $allowed): void
 function printUsage(): void
 {
     echo <<<'TXT'
-PHP AI Assistant MCP Server - CLI
+P3A - PHP AI Assistant MCP - CLI
 
 Usage: php bin/assistant.php <command> [options]
 
@@ -91,6 +93,10 @@ Commands:
 
   help
       Show this help.
+
+P3A - PHP AI Assistant MCP
+Developed by Azaran-code.ir (https://azaran-code.ir)
+Repository: https://github.com/saeedvir/P3A-MCP
 
 TXT;
     echo PHP_EOL;

@@ -118,6 +118,11 @@ return [
         Assert::contains("frame-ancestors 'none'", $csp);
         Assert::contains("form-action 'self'", $csp);
         Assert::contains('Administrator sign in', $page->body);
+        Assert::contains('P3A - PHP AI Assistant MCP', $page->body, 'Project name is shown in the footer');
+        Assert::contains('Developed by', $page->body);
+        Assert::contains('https://azaran-code.ir', $page->body);
+        Assert::contains('Azaran-code.ir', $page->body);
+        Assert::contains('https://github.com/saeedvir/P3A-MCP', $page->body);
         Assert::contains('Security warning', $page->body);
         Assert::contains('<code>admin</code> / <code>admin</code>', $page->body, 'Login page warns about the default credentials');
         Assert::notContains('token_sha256', $page->body);

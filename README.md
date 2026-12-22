@@ -1,4 +1,6 @@
-# PHP AI Assistant — MCP File, Database & Diagnostics Server
+# P3A - PHP AI Assistant MCP
+
+Developed by [Azaran-code.ir](https://azaran-code.ir) · Repository: [github.com/saeedvir/P3A-MCP](https://github.com/saeedvir/P3A-MCP)
 
 A production-oriented, framework-free **PHP 8.3+** server that exposes a single isolated workspace, optional allowlisted databases and native PHP server diagnostics to AI agents through the **Model Context Protocol (MCP)** over **Streamable HTTP** (with optional light co-existence on the same endpoint).
 
@@ -296,6 +298,10 @@ The live HTTP checks used during development (not part of the automated suite) v
 
 ---
 
-## License and status
+## Credits and status
 
-Internal project. No license file is included. Before production use, review [docs/security.md](docs/security.md), replace all placeholder values in `.assistant-config`, enable HTTPS, and confirm `doctor` passes without warnings you have not consciously accepted.
+- **Project:** P3A - PHP AI Assistant MCP
+- **Developed by:** [Azaran-code.ir](https://azaran-code.ir)
+- **Repository:** [github.com/saeedvir/P3A-MCP](https://github.com/saeedvir/P3A-MCP)
+
+No license file is included. Before production use, review [docs/security.md](docs/security.md), replace all placeholder values in `.assistant-config`, enable HTTPS, and confirm `doctor` passes without warnings you have not consciously accepted.

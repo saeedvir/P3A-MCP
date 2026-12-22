@@ -352,3 +352,7 @@ The server has no built-in backup or trash. Before enabling `delete`/mutation to
 | `database.export_directory` not writable | Create the directory/chown it for the PHP user or set `database.export_directory` to a writable path outside the web root. |
 | OpenCode shows `failed: Invalid result for tools/list` | The client expects modern `tools/list` fields (`ttlMs`, `cacheScope`, `resultType`). Confirm the deployed code includes the current `McpServer` and clear/restart the OpenCode background service (`opencode service restart`) so cached failures are dropped. |
 | OpenCode cannot connect on localhost | If OpenCode's background service runs in a different network context, bind the dev server to `0.0.0.0` and use the LAN IP URL in `opencode.json`. |
+
+---
+
+**P3A - PHP AI Assistant MCP** · Developed by [Azaran-code.ir](https://azaran-code.ir) · [GitHub repository](https://github.com/saeedvir/P3A-MCP)

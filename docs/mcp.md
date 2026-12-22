@@ -66,7 +66,7 @@ All modern results include:
   "resultType": "complete",
   "supportedVersions": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"],
   "capabilities": {"tools": {}},
-  "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "PHP AI Assistant", "version": "1.0.0"}},
+  "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "P3A - PHP AI Assistant MCP", "version": "1.0.0"}},
   "instructions": "File-management MCP server ...",
   "ttlMs": 600000,
   "cacheScope": "public"
@@ -123,7 +123,7 @@ POST /mcp
   "result": {
     "protocolVersion": "2025-11-25",
     "capabilities": {"tools": {}},
-    "serverInfo": {"name": "PHP AI Assistant", "version": "1.0.0"},
+    "serverInfo": {"name": "P3A - PHP AI Assistant MCP", "version": "1.0.0"},
     "instructions": "File-management MCP server ..."
   }
 }
@@ -202,7 +202,7 @@ Modern success response:
       "mtime": "2026-12-21T04:36:42+00:00"
     },
     "isError": false,
-    "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "PHP AI Assistant", "version": "1.0.0"}}
+    "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "P3A - PHP AI Assistant MCP", "version": "1.0.0"}}
   }
 }
 ```
@@ -862,3 +862,7 @@ Module scopes are additive and independent of the filesystem scopes (cumulative 
 | `server_info` | 6 diagnostics tools (registered by default; `modules.server_info=false` removes them) |
 
 With all filesystem scopes, all six `db_*` scopes, and `server_info` effective, `tools/list` returns **67 tools** (31 + 30 + 6). `db_execute_query` is declared with only `db_read`; write/destructive statements it receives are additionally checked for the matching capability at execution time and require confirmation.
+
+---
+
+**P3A - PHP AI Assistant MCP** · Developed by [Azaran-code.ir](https://azaran-code.ir) · [GitHub repository](https://github.com/saeedvir/P3A-MCP)

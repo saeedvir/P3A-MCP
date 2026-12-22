@@ -113,7 +113,7 @@ final class Config
         // app
         $app = self::section($raw, 'app', false);
         $appOut = [
-            'name' => self::string($app, 'name', 'PHP AI Assistant', 1, 100, 'app.name'),
+            'name' => self::string($app, 'name', 'P3A - PHP AI Assistant MCP', 1, 100, 'app.name'),
             'version' => self::string($app, 'version', '1.0.0', 1, 32, 'app.version'),
             'environment' => self::string($app, 'environment', 'production', 1, 32, 'app.environment'),
             'debug' => self::bool($app, 'debug', false, 'app.debug'),

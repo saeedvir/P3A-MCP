@@ -296,3 +296,7 @@ Modules are optional tool providers wired into the same `ToolRegistry` and `Tool
 - **Diagnostics module** (`src/Server/`, `ServerInfoTools`): registered unless `modules.server_info=false`; each tool requires the `server_info` scope plus its fine-grained `permissions.server_info.*` switch.
 
 To add another module, follow the same pattern: validate its configuration section in `Config`, add its scopes to `Config::SCOPES` and `Authorization` (with a matching `moduleEnabled()` branch), extend `AuditLogger::SENSITIVE_KEYS` for any secret-bearing arguments, register a new `ClosureTool` provider from `Bootstrap`, and add a suite under `tests/suites/` that covers scope visibility, success and failure paths. Keep module state under `storage/` or a configured protected directory, never inside the agent workspace, and never use shell execution to implement it.
+
+---
+
+**P3A - PHP AI Assistant MCP** · Developed by [Azaran-code.ir](https://azaran-code.ir) · [GitHub repository](https://github.com/saeedvir/P3A-MCP)

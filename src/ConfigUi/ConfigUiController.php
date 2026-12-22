@@ -30,6 +30,10 @@ final class ConfigUiController
 {
     private const COOKIE = 'assistant_config_admin';
     private const SESSION_TTL = AdminSessionStore::TTL_SECONDS;
+    private const PROJECT_NAME = 'P3A - PHP AI Assistant MCP';
+    private const DEVELOPER_NAME = 'Azaran-code.ir';
+    private const DEVELOPER_URL = 'https://azaran-code.ir';
+    private const REPOSITORY_URL = 'https://github.com/saeedvir/P3A-MCP';
 
     private readonly ConfigFileManager $files;
     private readonly AdminSessionStore $sessions;
@@ -349,7 +353,7 @@ final class ConfigUiController
         $action = $this->e($this->configUrl($basePath));
         $csrf = $this->e($session['csrf']);
         $defaultPassword = ConfigFileManager::isDefaultPassword((string) $fresh->get('admin.password_hash', ''));
-        $appName = $this->e((string) $fresh->get('app.name', 'PHP AI Assistant'));
+        $appName = $this->e((string) $fresh->get('app.name', self::PROJECT_NAME));
 
         $banner = '';
         if ($defaultPassword) {
@@ -499,12 +503,17 @@ final class ConfigUiController
 
     private function layout(Config $config, string $title, string $content): string
     {
-        $appName = $this->e((string) $config->get('app.name', 'PHP AI Assistant'));
+        $appName = $this->e((string) $config->get('app.name', self::PROJECT_NAME));
+        $footer = '<footer class="footer"><p><strong>' . $this->e(self::PROJECT_NAME) . '</strong>'
+            . ' &middot; Developed by <a href="' . $this->e(self::DEVELOPER_URL) . '" rel="noopener noreferrer">'
+            . $this->e(self::DEVELOPER_NAME) . '</a>'
+            . ' &middot; <a href="' . $this->e(self::REPOSITORY_URL) . '" rel="noopener noreferrer">GitHub repository</a>'
+            . '</p></footer>';
         return '<!doctype html><html lang="en"><head><meta charset="utf-8">'
             . '<meta name="viewport" content="width=device-width, initial-scale=1">'
             . '<meta name="robots" content="noindex,nofollow">'
             . '<title>' . $this->e($title) . ' &middot; ' . $appName . '</title>'
-            . '<style>' . $this->style() . '</style></head><body><main class="wrap">' . $content . '</main></body></html>';
+            . '<style>' . $this->style() . '</style></head><body><main class="wrap">' . $content . $footer . '</main></body></html>';
     }
 
     private function configUrl(string $basePath): string
@@ -556,6 +565,8 @@ button{appearance:none;border:1px solid transparent;border-radius:9px;padding:9p
 button.secondary{background:transparent;color:var(--text);border-color:var(--line);margin-top:0}
 button:hover{filter:brightness(1.06)}
 form.inline{margin:0}
+.footer{margin-top:28px;padding-top:16px;border-top:1px solid var(--line);color:var(--muted);font-size:.86rem;text-align:center}
+.footer p{margin:0}
 a{color:var(--accent)}
 CSS;
     }
