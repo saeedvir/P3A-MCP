@@ -296,7 +296,7 @@ The live HTTP checks used during development (not part of the automated suite) v
 - [docs/security.md](docs/security.md) — threat model, authentication/authorization, workspace isolation, ZIP safety, database confirmation workflow, diagnostics gating, logging/redaction, hardening checklist and known limitations.
 - [docs/configuration.md](docs/configuration.md) — every configuration key with type, default, constraints and behavior; environment interpolation; token setup.
 - [docs/deployment.md](docs/deployment.md) — Apache/LiteSpeed shared hosting, Nginx, permissions, HTTPS/proxy settings, verification and cron.
-- [docs/p3a-shared-hosts-fa.pdf](docs/p3a-shared-hosts-fa.pdf) — پرسش‌وپاس نصب و راه‌اندازی روی هاست‌های اشتراکی (فارسی).
+- [docs/p3a-shared-hosts-fa.pdf](docs/p3a-shared-hosts-fa.pdf) — آموزش نصب و راه‌اندازی روی هاست‌های اشتراکی (فارسی).
 - [docs/mcp.md](docs/mcp.md) — dual-era protocol details, headers, error codes, session lifecycle, tool reference and client configuration.
 
 ---
