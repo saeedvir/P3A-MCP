@@ -13,6 +13,7 @@ It is designed for Linux shared hosting: plain PHP files, no Composer install, n
   - Modern `2026-07-28`: stateless, `server/discover`, strict header/body agreement, `resultType` on every result.
   - Legacy `2025-11-25`, `2025-06-18`, `2025-03-26`: `initialize` + `Mcp-Session-Id` sessions, `DELETE` termination.
 - **Bearer-token authentication** with SHA-256 hashes only (plaintext tokens are rejected by configuration validation).
+- **Password-protected configuration UI** at `/config-mcp`: edit the raw configuration JSON and change the administrator password from a browser. Starts with `admin` / `admin` (persisted as `admin.password_hash` once changed) and shows a persistent warning until the default password is replaced.
 - **Layered authorization**: token scopes ∩ server-wide `permissions.*` ∩ module and per-connection grants; tools the caller cannot use are hidden from `tools/list` and rejected as unknown.
 - **Central workspace isolation** (`PathGuard`): traversal, absolute paths, symlinks, control characters, device names, protected configuration/log/cache paths and denied filename patterns.
 - **Hardened ZIP handling**: Zip Slip, symlink entries, encrypted entries, entry-count/size/ratio limits (zip-bomb protection), streaming byte caps, no overwrite by default, rollback of partial extraction.
@@ -20,7 +21,7 @@ It is designed for Linux shared hosting: plain PHP files, no Composer install, n
 - **Diagnostics safety**: no `phpinfo()`, no shell/process execution, detected-vs-unknown reporting, php.ini reads gated by `permissions.server_info.php_ini_file_read` with line redaction.
 - **Structured JSON-lines logging** (`app.log`, `audit.log`) with size-based rotation, retention pruning and secret/content redaction.
 - **File-backed rate limiting** and **file-backed legacy sessions** with sliding expiry.
-- Tested with an automated suite (`php tests/run.php`, 83 tests across 11 suites, including hermetic SQLite database tests and live MySQL driver tests) and live-tested against a real OpenCode `2.6.4` client (discovery, `tools/list`, `tools/call` through Code Mode).
+- Tested with an automated suite (`php tests/run.php`, 100 tests across 12 suites, including hermetic SQLite database tests, live MySQL driver tests and `/config-mcp` UI/controller tests) and live-tested against a real OpenCode `2.6.4` client (discovery, `tools/list`, `tools/call` through Code Mode).
 
 The database module is disabled by default (`.assistant-config.example` keeps it off) and uses PDO only when enabled. See [docs/architecture.md](docs/architecture.md#module-registration-and-extension) for the module architecture.
 
@@ -35,8 +36,9 @@ The database module is disabled by default (`.assistant-config.example` keeps it
 | `ext-zip` | Required for archive tools. |
 | `ext-pdo` + `pdo_mysql` / `pdo_mariadb` and/or `pdo_sqlite` | Required only when the database module is enabled; checked by `doctor`. |
 | `ext-mbstring`, `ext-fileinfo`, `ext-zlib` | Recommended (UTF-8 handling, MIME detection, compression). |
-| Writable directories | `storage/cache` (sessions, rate-limit state, pending database confirmations) and `storage/logs` (when logging is enabled). Also `database.export_directory` (default `storage/exports`, created on demand) when the database module is enabled. |
+| Writable directories | `storage/cache` (sessions, rate-limit state, pending database confirmations and `/config-mcp` sessions) and `storage/logs` (when logging is enabled). Also `database.export_directory` (default `storage/exports`, created on demand) when the database module is enabled. |
 | A workspace directory | Must exist, be readable/writable by PHP, outside the public web root. |
+| Writable configuration location (optional) | To save changes or change the password from `/config-mcp`, `.assistant-config` and its directory must be writable by the PHP user (atomic validated replacement uses a temporary file in the same directory). |
 
 `token:generate` uses `random_bytes()` (PHP core CSPRNG); no additional extension is required.
 
@@ -56,6 +58,7 @@ Edit `.assistant-config`:
 
 - Set `workspace.root` to an **existing absolute directory** outside the web root (for example `/home/USERNAME/private/assistant-workspace`). The example uses a placeholder and is intentionally not usable until edited.
 - Keep `security.require_https` as `true` in production.
+- The `/config-mcp` administrator password starts as `admin` / `admin` while `admin.password_hash` is empty. Sign in at `https://assistant.example.com/config-mcp` and change it immediately; the page and `doctor` warn until you do. To set it non-interactively, put a `password_hash()` digest in `admin.password_hash` (a plaintext value is rejected).
 - The example starts least-privilege: one token with `read` + `write` scopes, `permissions.delete=false`, `permissions.archive=false`, `modules.database=false` (with `database.enabled=false`), `modules.server_info=true`, `permissions.database.drop=false`, `permissions.server_info.php_ini_file_read=false` and `permissions.server_info.hostname=false`.
 - To enable database access, set `modules.database=true` and `database.enabled=true` (keep `permissions.database.enabled=true`, its default), define least-privilege `database.connections.<name>` entries (using `${ENV:...}` for credentials), set `database.secret` to a long random value, and grant the required `db_*` scopes to a dedicated token. Start with a `readonly` connection and `db_read` only.
 
@@ -137,11 +140,15 @@ Export `P3A_TOKEN` in the environment where OpenCode runs. OpenCode `2.6.4` was 
 | `POST` | `/mcp` (configurable) | JSON-RPC request or notification for both protocol eras. |
 | `DELETE` | `/mcp` | Terminate a legacy session (`Mcp-Session-Id` header). Returns `204`. |
 | `GET` | `/health` (configurable) | Liveness/configuration summary; public by default (`diagnostics.public_health`), otherwise requires bearer auth. |
+| `GET` | `/config-mcp` | Administrator sign-in page, or the configuration editor when signed in. |
+| `POST` | `/config-mcp` | Login, logout, validated configuration save and administrator password change (CSRF-protected forms). |
 | `GET` | `/` | Service metadata (name, version, MCP/health paths). |
 
 All other methods on `/mcp` return `405` with `Allow: POST, DELETE`; unknown routes return `404` with `{"error":{"code":1007,...}}`. Responses are always `application/json` (no SSE streams), with `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, and `X-Request-Id` on MCP transport responses.
 
-All `/mcp` responses are JSON-RPC 2.0 envelopes, including transport-level errors (auth, rate limit, payload size, method not allowed). See [docs/mcp.md](docs/mcp.md) for the full protocol reference.
+`/config-mcp` returns HTML (`text/html; charset=utf-8`) with its own headers: `Cache-Control: no-store, max-age=0`, `Pragma: no-cache`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex, nofollow`, `Cross-Origin-Resource-Policy: same-origin` and a strict `Content-Security-Policy`. It is reserved: `mcp.endpoint` and `diagnostics.health_endpoint` cannot be set to `/config-mcp`. Unknown subpaths such as `/config-mcp/unknown` stay JSON `404`s. The UI applies the same HTTPS (`security.require_https`) and Host allow-list (`security.allowed_hosts`) checks as `/mcp`, enforces CSRF tokens on its forms and rate-limits failed sign-ins per client IP (`Retry-After` seconds on `429`).
+
+All `/mcp` responses are JSON-RPC 2.0 envelopes, including transport-level errors (auth, rate limit, payload size, method not allowed). See [docs/mcp.md](docs/mcp.md) for the full protocol reference, and [docs/security.md](docs/security.md#admin-ui-authentication-config-mcp) for `/config-mcp` session, password and configuration-write safeguards.
 
 ---
 
@@ -210,7 +217,7 @@ php bin/assistant.php logs:prune [--config=<path>]
 ```
 
 - `token:generate` creates a random `mcp_...` bearer token and prints the token, its id, scopes and SHA-256 hash plus a ready-to-paste `auth.tokens` entry.
-- `doctor` checks PHP version, extensions, config validity, workspace/storage writability, token setup, HTTPS setting, protocol versions, token-scope coverage of enabled permissions, and — when the database module is enabled — enabled connections, PDO driver availability, export-directory writability, `database.secret`, confirmation TTL and permission summary (`module.server_info` reports diagnostics settings).
+- `doctor` checks PHP version, extensions, config validity, workspace/storage writability, token setup, HTTPS setting, administrator password status (warns while `admin.password_hash` is empty/default), protocol versions, token-scope coverage of enabled permissions, and — when the database module is enabled — enabled connections, PDO driver availability, export-directory writability, `database.secret`, confirmation TTL and permission summary (`module.server_info` reports diagnostics settings).
 - `tools:list` prints registered tools with required scopes.
 - `logs:prune` removes rotated log files older than `logging.retention_days`. Rotation also triggers an occasional automatic prune during logging.
 
@@ -229,7 +236,8 @@ public/
 src/
   autoload.php              PSR-4-style autoloader for Assistant\*
   Bootstrap.php             Service wiring
-  App/Application.php       HTTP routing (MCP, health, root, 404)
+  App/Application.php       HTTP routing (MCP, health, config UI, root, 404)
+  ConfigUi/                 /config-mcp controller, validated atomic config file editor, admin session store
   Core/                     Config loader, container, HTTP request/response
   Filesystem/               Path resolver/guard helpers, reader, writer, scanner, searcher
   Archive/ZipManager.php    Safe ZIP create/add/list/inspect/extract/delete
@@ -243,14 +251,14 @@ src/
                             DatabaseTools (30), ServerInfoTools (6)
   Exception/Exceptions.php  Domain exceptions
 storage/
-  cache/                    Sessions, rate-limit state and pending database confirmations (created automatically)
+  cache/                    Sessions, rate-limit state, pending database confirmations and admin UI sessions (created automatically)
   exports/                  Database exports (created automatically when the database module is used; not web-served)
   logs/                     app.log and audit.log (created automatically)
 tests/
   bootstrap.php             Test harness (Assert, TestEnvironment, DbTestEnv, TestMcp)
   run.php                   Test runner (optional substring filter)
-  suites/                   config, path_guard, filesystem, zip, mcp_protocol, security, bin, database,
-                            db_mysql, db_confirmation, server_info
+  suites/                   config, path_guard, filesystem, zip, mcp_protocol, security, bin, config_ui,
+                            database, db_mysql, db_confirmation, server_info
 ```
 
 ---
@@ -266,7 +274,7 @@ php tests/run.php
 - Runs all suites in `tests/suites/`; exits non-zero on failure.
 - Pass a substring to filter suites/tests: `php tests/run.php security`.
 - Tests run in isolated temporary environments under `tests/.tmp/tests` with their own workspace, storage, logs and config. The directory is removed at the end unless `TEST_KEEP=1` is set.
-- Current state: **83 tests passing** across 11 suites (config 12, path_guard 7, filesystem 9, zip 7, mcp_protocol 12, security 4, bin 4, database 14, db_mysql 5, db_confirmation 4, server_info 5).
+- Current state: **100 tests passing** across 12 suites (config 13, path_guard 7, filesystem 9, zip 7, mcp_protocol 12, security 4, bin 5, config_ui 5, database 21, db_mysql 6, db_confirmation 5, server_info 6).
 - The `database` suite is hermetic (SQLite). The `db_mysql` suite runs against a live local MySQL/MariaDB server (default `127.0.0.1:3306`, user `root`, empty password, scratch database `assistant_mcp_test`); it is skipped cleanly when no server is reachable. Start MySQL before running the full suite to exercise the live driver paths.
 - Syntax check all PHP files:
 

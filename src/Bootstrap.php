@@ -6,6 +6,7 @@ namespace Assistant;
 
 use Assistant\App\Application;
 use Assistant\Archive\ZipManager;
+use Assistant\ConfigUi\ConfigUiController;
 use Assistant\Core\Config;
 use Assistant\Core\Container;
 use Assistant\Database\Confirmation\ConfirmationManager;
@@ -204,12 +205,21 @@ final class Bootstrap
             $c->get('logger'),
         ));
 
+        $container->factory('config_ui', static fn (Container $c): ConfigUiController => new ConfigUiController(
+            $c->get('config'),
+            $c->get('security.validator'),
+            $c->get('rate_limiter'),
+            $c->get('audit'),
+            $c->get('logger'),
+        ));
+
         $container->factory('app', static fn (Container $c): Application => new Application(
             $c->get('config'),
             $c->get('mcp_transport'),
             $c->get('security.validator'),
             $c->get('security.authentication'),
             $c->get('logger'),
+            $c->get('config_ui'),
         ));
 
         return $container;

@@ -10,6 +10,7 @@ This document describes how the server is structured, how a request flows throug
 4. **Tools are declarative and thin.** Each tool has a JSON input schema, a required-scope list, and delegates to a service (`FileReader`, `FileWriter`, `DirectoryManager`, `FileManager`, `FileSearcher`, `ZipManager`).
 5. **Fail closed.** Authentication and `permissions.read` cannot be disabled. Plaintext token config is rejected. Unknown tool arguments are rejected. Protected paths cannot be read, written, moved, or deleted.
 6. **No secret or content leakage.** Request bodies, file contents and bearer tokens are never written to logs; argument summaries and logger redaction are described in [security.md](security.md).
+7. **Single administrator, no framework for the UI.** `/config-mcp` is rendered server-side with plain PHP HTML and a strict CSP/security headers. Configuration edits are validated on a temporary copy with the same `Config::load()` used at bootstrap before the real file is replaced.
 
 ## Directory layout
 
@@ -20,7 +21,11 @@ bin/assistant.php           CLI: token:generate, doctor, tools:list, logs:prune,
 src/
   autoload.php              Autoloader for the Assistant\ namespace
   Bootstrap.php             Builds the service container from Config
-  App/Application.php       Routes /mcp, /health, / and 404s; base-path guard
+  App/Application.php       Routes /mcp, /health, /config-mcp, / and 404s; base-path guard
+  ConfigUi/
+    ConfigFileManager.php   Fresh config reload, raw read, credential checks, validated atomic saves
+    AdminSessionStore.php   Server-side /config-mcp sessions under storage/cache/config-ui-sessions
+    ConfigUiController.php  /config-mcp login, CSRF, config editor, password change and HTML rendering
   Core/
     Config.php              Strict JSON config: interpolation, validation, defaults
     Container.php           Minimal lazy service container
@@ -34,7 +39,7 @@ src/
     Authorization.php       Effective scopes = token scopes ∩ permissions.*
     RateLimiter.php         Fixed-window per-key limiter stored as JSON files
     SessionStore.php        Legacy MCP sessions stored as hashed JSON files
-    SecurityValidator.php   HTTPS, Host allow-list, Origin allow-list, client IP
+    SecurityValidator.php   HTTPS, Host allow-list, Origin allow-list, client IP; Host+HTTPS-only variant for /config-mcp
   Database/
     DatabaseManager.php     Allowlisted connections, capability checks, query/write execution, operation revalidation
     ConnectionFactory.php   Named PDO connections (mysql/maria/sqlite), sanitized open errors
@@ -100,12 +105,25 @@ Application::handle(request, basePath)
   │  base-path guard -> 404 if path is outside configured base
   │  route: mcp.endpoint -> transport
   │         health_endpoint -> health
+  │         /config-mcp -> ConfigUiController
   │         / -> service metadata
   ▼
 StreamableHttpTransport::handle(request)
 ```
 
 `public/index.php` computes the base path from `SCRIPT_NAME` (the directory containing `index.php`) or from the `ASSISTANT_BASE_PATH` environment variable when set (for example `router.php` sets `/`). Responses are emitted through `HttpResponse::send()`.
+
+### Configuration UI routing
+
+`ConfigUiController::handle()` is independent of MCP authentication and uses its own cookie/CSRF session flow:
+
+1. `SecurityValidator::validateHostAndHttps()` enforces `security.allowed_hosts` and `security.require_https`; `mcp.allowed_origins` is not applied here because writes use CSRF tokens and `SameSite=Strict`.
+2. Only `GET`/`POST` are accepted (`405` HTML with `Allow: GET, POST`); POST bodies are bounded.
+3. The current configuration is freshly reloaded (`ConfigFileManager::freshConfig()`), and the `assistant_config_admin` cookie is resolved through `AdminSessionStore` against the current `admin.password_hash`. `GET` renders either the sign-in page or, for a valid session, the editor.
+4. `POST action=login` validates the login nonce CSRF token, consumes the per-IP `config_ui_login:<ip>` rate limit, verifies `admin`/password against the current password hash, creates a server-side session and returns the editor. Other actions require a valid authenticated session and session CSRF token.
+5. `save_config` validates the submitted raw JSON in `ConfigFileManager::validateAndReplace()` (temporary file in the config directory → `Config::load()` → atomic `rename()`), then reloads the configuration. If `admin.password_hash` changed, the session is destroyed and sign-in is required again.
+6. `change_password` verifies the current password, requires a new 8–72-byte password (not `admin`), writes its `password_hash()` digest into the raw config via `updatePasswordHash()`, destroys the old session and issues a fresh one bound to the new hash.
+7. `logout` destroys the session. Responses are HTML with `no-store`, `nosniff`, `DENY`, `no-referrer`, `noindex`, same-origin resource policy and a strict CSP; audit events are written without passwords, hashes or config contents.
 
 ### MCP transport pipeline
 
@@ -226,7 +244,8 @@ All runtime state lives under `storage/` (paths configured by `storage.cache_dir
 | Path | Content | Behavior |
 |---|---|---|
 | `storage/cache/sessions/<sha256(session-id)>.json` | Legacy session: `id`, `token_id`, `protocol_version`, `client_info`, `created_at`, `last_seen`, `expires_at` | Session id is 48 lowercase hex characters; filename is its SHA-256. Stored session id is validated on read. Expired sessions are deleted when accessed. `SessionStore::cleanup()` removes expired, stale, or corrupt `*.json` session files. |
-| `storage/cache/ratelimit/<sha256(key)>.json` | Fixed-window counter: `window_start`, `count` | Key is `token:<token-id>`; only the hash is used in the filename and the raw key is never stored. Window rolls over when elapsed or when the clock moves backwards; blocked requests do not increment the counter. Disabled limiter writes nothing. |
+| `storage/cache/ratelimit/<sha256(key)>.json` | Fixed-window counter: `window_start`, `count` | Keys are `token:<token-id>` for MCP requests and `config_ui_login:<client-ip>` for `/config-mcp` sign-ins; only the hash is used in the filename and the raw key is never stored. Window rolls over when elapsed or when the clock moves backwards; blocked requests do not increment the counter. Disabled limiter writes nothing. |
+| `storage/cache/config-ui-sessions/<sha256(session-id)>.json` | `/config-mcp` admin session: `expires_at`, `csrf`, `credential` (fingerprint of the current `admin.password_hash`) | Cookie holds the random 64-hex session id; file stores only its SHA-256 name, a 32-hex CSRF token, a 30-minute expiry and a hash-derived credential fingerprint. Mode `0600`. Destroyed on logout, password change or hash mismatch; expired/corrupt files deleted lazily and opportunistically. |
 | `storage/cache/dbconfirmations/<sha256(operation-id)>.json` | Pending destructive database operation: `operation_id`, `token_id`, `challenge`, `operation` (frozen action/connection/statements), `hmac`, `created_at`, `expires_at` | Created only by destructive/confirmation-gated database tools; deleted on confirm, cancel, rejection or expiry. Single-use and token-bound. |
 | `database.export_directory` (default `storage/exports/`) | CSV/SQL database exports (`export-YYYYMMDD-HHMMSS-<table>-<random>.<ext>`) | Created on demand by `DatabaseExporter`; protected from workspace tools and never web-served. SQL exports wrap rows in `BEGIN;`/`COMMIT;`. |
 | `storage/logs/app.log` (+ `.1`, `.2`, ...) | Operational events (`debug`/`info`/`warning`/`error`) | JSON lines; size-based rotation (`logging.max_file_bytes`), keeps `logging.max_files` total files (active plus rotations), occasional automatic `prune()` of rotated files older than `logging.retention_days`. |
@@ -243,7 +262,7 @@ Every line is one JSON object:
 ```
 
 - `app.log` events include `mcp.request`, `http.rejected`, `http.unhandled_exception`, `mcp.internal_error`, `tool.internal_error`.
-- `audit.log` events include `auth.failure`, `security.violation`, `tool.call`, `file.mutation`, `session.created`, `session.terminated`, plus database events `db.connection.opened`, `db.query`, `db.mutation`, `db.export`, `db.confirmation.created`, `db.confirmation.executed`, `db.confirmation.rejected`.
+- `audit.log` events include `auth.failure`, `security.violation`, `tool.call`, `file.mutation`, `session.created`, `session.terminated`, database events `db.connection.opened`, `db.query`, `db.mutation`, `db.export`, `db.confirmation.created`, `db.confirmation.executed`, `db.confirmation.rejected`, and config UI events `config_ui.login_success`, `config_ui.login_failed`, `config_ui.login_rate_limited`, `config_ui.login_csrf_rejected`, `config_ui.csrf_rejected`, `config_ui.config_saved`, `config_ui.config_save_failed`, `config_ui.password_changed`, `config_ui.password_change_failed`, `config_ui.session_revoked`, `config_ui.logout`.
 
 Redaction is applied twice: `AuditLogger::summarizeArguments` replaces sensitive argument values with `[redacted N bytes]`, then `Logger::redact` recursively overwrites keys matching token/authorization/password/secret/content/body regexes with `[redacted]`, replaces `Bearer <value>` strings with `Bearer [redacted]`, and clips long strings to 500 characters plus an ellipsis. See [security.md](security.md#logging-and-redaction).
 
@@ -257,7 +276,7 @@ Redaction is applied twice: `AuditLogger::summarizeArguments` replaces sensitive
 4. Normalizes and validates each section, filling defaults, resolving relative paths, requiring `workspace.root` to be an existing readable directory that is not a filesystem root, and verifying that cache and log directories are writable (creating them when needed).
 5. Returns an immutable-ish `Config` object with dotted-path `get()` access and a non-secret `safeSummary()`.
 
-`Bootstrap::create(?string $configPath)` wires the container: config, logger, audit logger, security services, filesystem services, ZIP manager, tool registry/providers, dispatcher, MCP server, transport and application. Details of every key are in [configuration.md](configuration.md).
+`Bootstrap::create(?string $configPath)` wires the container: config, logger, audit logger, security services, filesystem services, ZIP manager, tool registry/providers, dispatcher, MCP server, transport, config UI controller and application. Details of every key are in [configuration.md](configuration.md).
 
 ## Error model
 

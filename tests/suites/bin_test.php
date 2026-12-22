@@ -42,6 +42,28 @@ if (!function_exists('doctor_check')) {
 }
 
 return [
+    'doctor_warns_while_config_ui_default_password_is_active' => static function (): void {
+        $env = TestEnvironment::create();
+        [$code, $json] = doctor_json($env->configPath);
+        Assert::same(0, $code, 'Default admin password warning is recommended-level, not fatal');
+        $check = doctor_check($json, 'admin.password');
+        Assert::true($check !== null, 'admin.password check is present');
+        Assert::false($check['ok']);
+        Assert::same('recommended', $check['severity']);
+        Assert::contains('/config-mcp', $check['detail']);
+        Assert::contains('admin/admin', $check['detail']);
+
+        $custom = TestEnvironment::create([
+            'admin' => ['password_hash' => password_hash('long-enough-admin-pass', PASSWORD_DEFAULT)],
+        ]);
+        [$code2, $json2] = doctor_json($custom->configPath);
+        Assert::same(0, $code2);
+        $check2 = doctor_check($json2, 'admin.password');
+        Assert::true($check2 !== null && $check2['ok']);
+        Assert::same('info', $check2['severity']);
+        Assert::notContains('long-enough-admin-pass', json_encode($json2) ?: '');
+    },
+
     'doctor_warns_when_enabled_permission_has_no_token_scope' => static function (): void {
         // Default permissions (all four on) but a token that only grants read+write:
         // `delete` and `archive` are enabled yet unreachable -> warning, exit code still 0.

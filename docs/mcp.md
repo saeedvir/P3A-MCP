@@ -2,6 +2,8 @@
 
 This server speaks the **Model Context Protocol** over **Streamable HTTP**, on a single `POST /mcp` endpoint (configurable via `mcp.endpoint`), with `DELETE /mcp` for legacy session termination. Both the modern era (`2026-07-28`, stateless) and the legacy session-based eras (`2025-11-25`, `2025-06-18`, `2025-03-26`) are supported on the same endpoint. Responses are plain JSON documents — the server never emits SSE streams — with `Content-Type: application/json; charset=utf-8`.
 
+`/config-mcp` is reserved for the browser administration UI (HTML, own login/CSRF flow, see [security.md](security.md#admin-ui-authentication-config-mcp)); it is not an MCP endpoint and `mcp.endpoint` / `diagnostics.health_endpoint` cannot use that path.
+
 Every MCP request requires:
 
 - `Authorization: Bearer <token>` (see [security.md](security.md#authentication))
@@ -26,7 +28,7 @@ Transport responses also include:
 | Rate limit exceeded | HTTP 429, code `1003`, `Retry-After: <seconds>` |
 | `Host` / `Origin` / HTTPS violation | HTTP 400 or 403, code `1006` or `1002` (see [security.md](security.md#request-hardening)) |
 | `GET` or other non-POST/DELETE method on `/mcp` | HTTP 405, code `1008`, `Allow: POST, DELETE` |
-| Unknown route (outside `mcp.endpoint` / health endpoint) | HTTP 404, code `1007`, JSON body `{"error":{"code":1007,"message":"Not found."}}` (no `jsonrpc`/`id` — routing-level, not JSON-RPC, error) |
+| Unknown route (outside `mcp.endpoint` / health endpoint; `/config-mcp` serves the admin UI HTML) | HTTP 404, code `1007`, JSON body `{"error":{"code":1007,"message":"Not found."}}` (no `jsonrpc`/`id` — routing-level, not JSON-RPC, error) |
 
 ## Era selection
 

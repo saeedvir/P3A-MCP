@@ -40,6 +40,19 @@ On shared hosting the PHP process usually runs as your account user, so standard
 sudo -u www-data php /home/USERNAME/p3a/bin/assistant.php doctor --config=/home/USERNAME/p3a/.assistant-config
 ```
 
+**Configuration editing from `/config-mcp`:** saving configuration or changing the administrator password from the web UI uses a temporary file in the configuration file's directory and atomically replaces `.assistant-config`. That directory must be writable by the PHP user. To keep the project code read-only, put the configuration in its own private writable directory outside the web root and point PHP at it with the `ASSISTANT_CONFIG_PATH` environment variable:
+
+```bash
+mkdir -p /home/USERNAME/private/p3a-config
+chmod 750 /home/USERNAME/private/p3a-config
+cp .assistant-config.example /home/USERNAME/private/p3a-config/.assistant-config
+chmod 600 /home/USERNAME/private/p3a-config/.assistant-config
+# Then set ASSISTANT_CONFIG_PATH=/home/USERNAME/private/p3a-config/.assistant-config
+# in the web server / PHP-FPM environment (and use --config= for CLI commands).
+```
+
+Requiring the PHP user to own/write `/home/USERNAME/private/p3a-config` (`chown USERNAME:www-data`, `chmod 750`) is safer than making the project root writable. If the config stays in the project root, make only that file and its directory writable for UI saves (the directory write bit is required for `rename()` of the temporary file); otherwise keep them read-only and edit via CLI/File Manager, accepting that `/config-mcp` saves return an error page.
+
 ## 2. Create the configuration and token
 
 ```bash
@@ -57,9 +70,10 @@ php bin/assistant.php token:generate --id=primary-agent --scopes=read,write --js
 ```
 
 3. Review `permissions` (example: `read` + `write`, `delete` and `archive` disabled), nested `permissions.database.*` / `permissions.server_info.*` switches, and `security.require_https` (`true` in production).
-4. Optionally set `security.allowed_hosts` to `["assistant.example.com"]` once you know the exact host clients will use.
-5. Keep `${ENV:...}` placeholders in mind: the web server/PHP-FPM environment and the CLI environment must define those variables if you use them.
-6. **Optional database module:** leave `modules.database=false` / `database.enabled=false` (the example default) if unused. To enable it:
+4. Set the `/config-mcp` administrator password. `admin.password_hash` is empty in the example, which activates the built-in default login `admin` / `admin` and a persistent warning; either sign in at `https://assistant.example.com/config-mcp` and change it immediately, or pre-populate `admin.password_hash` with a `password_hash()` digest (plaintext is rejected). Changing it invalidates existing admin sessions.
+5. Optionally set `security.allowed_hosts` to `["assistant.example.com"]` once you know the exact host clients will use (this also applies to `/config-mcp`).
+6. Keep `${ENV:...}` placeholders in mind: the web server/PHP-FPM environment and the CLI environment must define those variables if you use them. The `/config-mcp` editor preserves placeholders in the raw file and never writes resolved env values back.
+7. **Optional database module:** leave `modules.database=false` / `database.enabled=false` (the example default) if unused. To enable it:
    - Confirm `ext-pdo` plus `pdo_mysql`/`pdo_mariadb` and/or `pdo_sqlite` are loaded (cPanel → Select PHP Version → Extensions, or install `php8.3-mysql`/`php8.3-sqlite3`); `doctor` checks this.
    - Set `modules.database=true`, `database.enabled=true` (keep `permissions.database.enabled=true`, its default) and define least-privilege `database.connections.<name>` entries (allowlisted names; `driver` one of `mysql`, `maria`, `sqlite`). Provide username/password through `${ENV:ASSISTANT_DB_USER}` / `${ENV:ASSISTANT_DB_PASSWORD}` in the web/PHP-FPM environment (not committed to the config, and never returned by tools or logs).
    - Set `database.secret` to a long random value (for example via `${ENV:ASSISTANT_DB_SECRET}`). It signs pending confirmation records; without it a key derived from token hashes and the cache path is used.
@@ -75,7 +89,7 @@ php bin/assistant.php doctor
 php bin/assistant.php tools:list
 ```
 
-`doctor` must exit 0. A `[WARN] security.https: HTTPS is NOT required` entry means `require_https` is `false` — acceptable only for local development. A `[WARN] permissions.token-coverage` entry means one or more `permissions.*` (including enabled `permissions.database.*` scopes) are enabled but no token's scopes can satisfy them; tools requiring the missing scope stay hidden for every token. Add the scope to a token (re-issuing the token entry in `auth.tokens`) or disable the permission. When the database module is enabled, `doctor` also reports `database.connections` (enabled count, read-only count, default and missing PDO drivers), `database.export_directory`, `database.secret` (a recommended warning when empty), `database.confirmations` (TTL/cache path) and `database.permissions`; `module.server_info` summarises diagnostics settings.
+`doctor` must exit 0. A `[WARN] security.https: HTTPS is NOT required` entry means `require_https` is `false` — acceptable only for local development. A `[WARN] admin.password` entry means the default `/config-mcp` login `admin` / `admin` is still active; sign in and change it. A `[WARN] permissions.token-coverage` entry means one or more `permissions.*` (including enabled `permissions.database.*` scopes) are enabled but no token's scopes can satisfy them; tools requiring the missing scope stay hidden for every token. Add the scope to a token (re-issuing the token entry in `auth.tokens`) or disable the permission. When the database module is enabled, `doctor` also reports `database.connections` (enabled count, read-only count, default and missing PDO drivers), `database.export_directory`, `database.secret` (a recommended warning when empty), `database.confirmations` (TTL/cache path) and `database.permissions`; `module.server_info` summarises diagnostics settings.
 
 ## 3. Web server configuration
 
@@ -87,7 +101,7 @@ The bundled `public/.htaccess` already:
 
 - disables directory listing and sets `DirectoryIndex index.php`;
 - forwards the `Authorization` header to PHP under CGI/FastCGI (`E=HTTP_AUTHORIZATION`);
-- rewrites every non-file request (`/mcp`, `/health`, `/`) to `index.php`;
+- rewrites every non-file request (`/mcp`, `/health`, `/config-mcp`, `/`) to `index.php`;
 - clears `X-Powered-By` when `mod_headers` is available.
 
 Requirements: `AllowOverride All` (or at least `FileInfo Options=Indexes,MultiViews` and `AuthConfig`), `mod_rewrite` enabled. The base path is computed from `SCRIPT_NAME` and will be `/`, so clients use `https://assistant.example.com/mcp` and `https://assistant.example.com/health`.
@@ -133,7 +147,7 @@ If you cannot change the document root, upload the project as a folder (for exam
 - MCP endpoint: `https://example.com/p3a/public/mcp`
 - Health endpoint: `https://example.com/p3a/public/health`
 
-The base path is auto-detected from `SCRIPT_NAME`, so no extra configuration is required. Verify `.htaccess` overrides work on your host (some shared hosts ignore nested `Require` rules or disable `AllowOverride`). A subdomain with a custom document root is strongly preferred.
+The base path is auto-detected from `SCRIPT_NAME`, so no extra configuration is required. `/config-mcp` is served through the same front controller at `https://example.com/p3a/public/config-mcp`. Verify `.htaccess` overrides work on your host (some shared hosts ignore nested `Require` rules or disable `AllowOverride`). A subdomain with a custom document root is strongly preferred.
 
 ### Option C — Nginx + PHP-FPM
 
@@ -250,6 +264,16 @@ curl -sS -i -X POST "https://$HOST/mcp" \
 
 The response includes an `Mcp-Session-Id` header; send it on subsequent requests and `DELETE /mcp` with the same header to terminate. See [mcp.md](mcp.md#legacy-era-2025-11-252025-06-182025-03-26) for the full sequence.
 
+### Configuration UI check
+
+`GET https://$HOST/config-mcp` returns the administrator sign-in page (`200`, `text/html`). Sign in with the default `admin` / `admin` only to change the password; the page and `doctor` warn until the default is replaced. The UI requires HTTPS (when `security.require_https=true`), honors `security.allowed_hosts`, sets an `HttpOnly; SameSite=Strict` admin cookie, and validates every saved configuration on a temporary copy before replacing `.assistant-config`. After saving, the next request loads the new configuration automatically.
+
+```bash
+curl -sS -i "https://$HOST/config-mcp" | head -n 20
+```
+
+A `403 HTTPS is required`/`Host is not allowed` response means the same HTTPS/Host configuration issues as `/mcp` apply. A `422` after submitting a save means validation failed (the existing file was left unchanged); check the message shown on the page. If saving fails because the file or its directory is not writable, fix ownership as described in section 1 or set `ASSISTANT_CONFIG_PATH` to a writable private directory.
+
 ## 6. Connecting OpenCode
 
 Create or update `opencode.json` in the client project (or `.opencode/opencode.json`):
@@ -317,6 +341,10 @@ The server has no built-in backup or trash. Before enabling `delete`/mutation to
 | `tools/list` or `tools/call` shows fewer tools than expected | Tools are hidden unless all required scopes are in both the token scopes and `permissions.*`. E.g. `delete` tools need token `delete` and `permissions.delete=true`; `zip_create` needs token `write`+`archive` and `permissions.archive=true`. |
 | Log files are empty | `logging.enabled=false`, `logging.level` filters the events, or the log directory is not writable. `mcp.request` events are `debug` level, so an `info` threshold hides them by design. |
 | `doctor` reports `workspace.writable` false | PHP user cannot write to `workspace.root`. Fix ownership/permissions or point `workspace.root` to a writable directory. |
+| `doctor` warns `admin.password`; `/config-mcp` shows `Security warning` | The default administrator login `admin` / `admin` is still active (`admin.password_hash` empty). Sign in at `/config-mcp` and change the password, or set `admin.password_hash` to a `password_hash()` digest; plaintext values are rejected. |
+| `/config-mcp` change-password or save fails with "not writable" | The configuration file and its directory must be writable by the PHP user for atomic replacement. Move `.assistant-config` to a private writable directory via `ASSISTANT_CONFIG_PATH` (recommended; keeps code read-only) or grant write permissions on the config file's directory. |
+| `/config-mcp` sign-in appears to succeed but returns to the sign-in page or loops | Cookies are `Secure` when HTTPS is required/active; use `https://` (or a local dev config with `require_https=false`). Sessions live under `storage.cache_directory/config-ui-sessions/`, which must be writable. Changing the admin password revokes all existing admin sessions. |
+| `/config-mcp` returns `429 Too many attempts` | Failed sign-ins are rate-limited per client IP using `rate_limit.max_requests` / `window_seconds`; wait for `Retry-After` seconds. Clear stale rate-limit state under `storage/cache/ratelimit/` only if you understand the impact. |
 | `doctor` fails `database.connections` | Database module is enabled (`modules.database=true` and `database.enabled=true`) but no connection is enabled, or a required PDO driver (`pdo_mysql`/`pdo_sqlite`) is missing. Enable a connection and install the PHP extension. |
 | `db_test_connection` or any `db_*` tool reports "Connection ... is not configured" / unknown tool | Only names under `database.connections` are addressable; `db_*` tools are also hidden unless the token has the matching `db_*` scopes, `modules.database`, `database.enabled`, `permissions.database.enabled` and the matching `permissions.database.*` capability are enabled. |
 | `db_confirm_operation` reports expired / invalid / unknown operation | Confirmation records are single-use and time-limited (`database.confirmation_ttl_seconds`, default 300 s); a rejected attempt burns the record. Re-run the destructive tool, show the new preview and obtain fresh approval. Confirmations are also bound to the token that prepared them. |

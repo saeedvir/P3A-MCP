@@ -33,6 +33,9 @@
       }
     ]
   },
+  "admin": {
+    "password_hash": ""
+  },
   "modules": {
     "database": false,
     "server_info": true

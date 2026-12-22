@@ -245,6 +245,50 @@ return [
         Assert::true(is_dir((string) $config->get('storage.cache_directory')), 'Relative cache directory is created on load');
     },
 
+    'validates_admin_password_hash_and_reserves_config_ui_endpoint' => static function (): void {
+        $env = TestEnvironment::create();
+        // Empty/omitted means the built-in default password is active (UI warns).
+        Assert::same('', $env->config->get('admin.password_hash'));
+        $custom = config_variant($env, static function (array &$d): void {
+            $d['admin'] = ['password_hash' => password_hash('LongEnoughPass123!', PASSWORD_DEFAULT)];
+        });
+        Assert::true(password_verify('LongEnoughPass123!', (string) $custom->get('admin.password_hash')));
+
+        // Plaintext or malformed hashes are rejected, never treated as credentials.
+        foreach (['admin', 'plaintext-password', '$2y$not-a-real-hash'] as $bad) {
+            Assert::throws(
+                static fn () => config_variant($env, static function (array &$d) use ($bad): void {
+                    $d['admin'] = ['password_hash' => $bad];
+                }),
+                ConfigException::class,
+                'valid password_hash'
+            );
+        }
+        Assert::throws(
+            static fn () => config_variant($env, static function (array &$d): void {
+                $d['admin'] = 'admin';
+            }),
+            ConfigException::class,
+            'section "admin" must be an object'
+        );
+
+        // The fixed administration route cannot be shadowed by MCP or health endpoints.
+        Assert::throws(
+            static fn () => config_variant($env, static function (array &$d): void {
+                $d['mcp']['endpoint'] = '/config-mcp';
+            }),
+            ConfigException::class,
+            '/config-mcp'
+        );
+        Assert::throws(
+            static fn () => config_variant($env, static function (array &$d): void {
+                $d['diagnostics']['health_endpoint'] = '/config-mcp/';
+            }),
+            ConfigException::class,
+            '/config-mcp'
+        );
+    },
+
     'interpolates_environment_variables' => static function (): void {
         $env = TestEnvironment::create();
         $secret = str_repeat('a1b2c3d4', 8);

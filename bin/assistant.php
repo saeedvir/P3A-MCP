@@ -338,6 +338,16 @@ function cmdDoctor(array $options, string $projectRoot): int
         $https = $config->get('security.require_https') === true;
         $add('security.https', $https, $https ? 'HTTPS is required' : 'HTTPS is NOT required (acceptable only for local development)', $https ? 'info' : 'recommended');
 
+        $defaultAdmin = \Assistant\ConfigUi\ConfigFileManager::isDefaultPassword((string) $config->get('admin.password_hash', ''));
+        $add(
+            'admin.password',
+            !$defaultAdmin,
+            $defaultAdmin
+                ? 'Default administrator password (admin/admin) is still active for /config-mcp; sign in and change it'
+                : 'Custom administrator password hash is configured for /config-mcp',
+            $defaultAdmin ? 'recommended' : 'info'
+        );
+
         $add('mcp.versions', true, 'Supported protocol versions: ' . implode(', ', (array) $config->get('mcp.supported_versions')), 'info');
         $add('mcp.endpoint', true, 'MCP endpoint: ' . $config->get('mcp.endpoint') . ' | health: ' . $config->get('diagnostics.health_endpoint'), 'info');
     }

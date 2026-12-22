@@ -30,6 +30,17 @@ final class SecurityValidator
         $this->validateHttps($request);
     }
 
+    /**
+     * Apply only the Host allow-list and HTTPS requirements (used by the
+     * /config-mcp administration UI, which is protected by its own login and
+     * CSRF tokens instead of MCP Origin rules).
+     */
+    public function validateHostAndHttps(HttpRequest $request): void
+    {
+        $this->validateHost($request);
+        $this->validateHttps($request);
+    }
+
     public function isSecure(HttpRequest $request): bool
     {
         if ($request->secure) {

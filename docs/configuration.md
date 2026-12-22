@@ -68,7 +68,7 @@ All keys are optional unless marked **required**. Defaults shown are what the se
 | Key | Type | Default | Constraints / notes |
 |---|---|---|---|
 | `transport` | string | `"streamable-http"` | Must be exactly `"streamable-http"`. |
-| `endpoint` | string | `"/mcp"` | Absolute path, 1–100 chars, matching `^/[A-Za-z0-9_\-./]*$`, no `..` and no `//`. Served relative to the application base path. |
+| `endpoint` | string | `"/mcp"` | Absolute path, 1–100 chars, matching `^/[A-Za-z0-9_\-./]*$`, no `..` and no `//`. Served relative to the application base path. Must not be `/config-mcp` (reserved for the administration UI). |
 | `supported_versions` | array of strings | `["2026-07-28","2025-11-25","2025-06-18","2025-03-26"]` | Non-empty, no duplicates, only known versions. Must include `"2026-07-28"` and at least one legacy version. Order matters for legacy negotiation: the first legacy entry is the fallback when a client requests an unsupported version. |
 | `instructions` | string | Built-in file-management guidance | 0–4000 bytes. Returned by `server/discover` and legacy `initialize`. |
 | `max_request_bytes` | integer | `2097152` (2 MiB) | 1024–33554432. Larger `POST /mcp` bodies (declared or actual) get HTTP 413 / code `1004`. |
@@ -94,6 +94,16 @@ php bin/assistant.php token:generate --id=agent-a --scopes=read,write --json
 ```
 
 The command prints `token` (plaintext, shown once), `id`, `scopes`, `token_sha256`, and a ready-to-paste `config_entry`. Only `config_entry` belongs in the config file; keep the plaintext token in the client's secret store/environment.
+
+### `admin`
+
+Optional settings for the `/config-mcp` web administration UI. The login username is fixed as `admin`.
+
+| Key | Type | Default | Constraints / notes |
+|---|---|---|---|
+| `password_hash` | string | `""` | Empty means the built-in default credentials `admin` / `admin` are accepted (the UI shows a persistent warning and `doctor` emits a recommended warning until changed). Otherwise it must be a `password_hash()` digest (bcrypt, Argon2i or Argon2id); plaintext passwords and malformed values are rejected at configuration load. The **Administrator password** form in `/config-mcp` updates it in place; changing it invalidates existing `/config-mcp` sessions. Plaintext passwords are never written to the config file. |
+
+Forgotten administrator password: set `admin.password_hash` to `""` (restores the warned-about default `admin` / `admin`) or paste a new `password_hash()` digest directly (for example `php -r 'echo password_hash("your-new-password", PASSWORD_DEFAULT), PHP_EOL;'`), then sign in and change it immediately from the UI.
 
 ### `permissions`
 
@@ -145,7 +155,7 @@ Each key is a boolean. `permissions.<scope>` is AND-ed with the token scopes: ev
 
 | Key | Type | Default | Constraints / notes |
 |---|---|---|---|
-| `cache_directory` | string | `"storage/cache"` | 1–255 bytes. Relative to project root. Created if missing and must be writable (write probe at load). Holds `sessions/`, `ratelimit/` and `dbconfirmations/`. |
+| `cache_directory` | string | `"storage/cache"` | 1–255 bytes. Relative to project root. Created if missing and must be writable (write probe at load). Holds `sessions/`, `ratelimit/`, `dbconfirmations/` and `config-ui-sessions/`. |
 
 ### `logging`
 
@@ -227,7 +237,7 @@ Limits are per token id, not per IP. Every authenticated `/mcp` request counts, 
 | Key | Type | Default | Constraints / notes |
 |---|---|---|---|
 | `public_health` | boolean | `true` | When `false`, `GET /health` requires the same bearer token as `/mcp`. |
-| `health_endpoint` | string | `"/health"` | Valid endpoint path (same rules as `mcp.endpoint`) and must differ from `mcp.endpoint`. |
+| `health_endpoint` | string | `"/health"` | Valid endpoint path (same rules as `mcp.endpoint`), must differ from `mcp.endpoint` and must not be the reserved `/config-mcp` administration path. |
 
 ### `modules`
 
@@ -308,6 +318,7 @@ It sets:
 - `app.environment: "production"`, `app.debug: false`
 - `mcp.supported_versions` with all four versions, legacy sessions enabled, 1 hour sliding TTL
 - one token (`primary-agent`) with `["read", "write"]`
+- `admin.password_hash: ""` (default `admin` / `admin`; change it at `/config-mcp` immediately, see `admin`)
 - `permissions.delete: false`, `permissions.archive: false`, the default nested `permissions.database` / `permissions.server_info` switches
 - `security.require_https: true`, `trust_proxy_headers: false`, default denied paths
 - full `limits`, `exclude`, `archive`, and `rate_limit` sections with their defaults
@@ -377,5 +388,6 @@ Invalid configuration fails closed before any request is served:
 
 - CLI commands exit non-zero and print the validation message.
 - HTTP requests receive HTTP 500 with `{"error":{"code":1009,"message":"Server is not configured correctly. Check server logs."}}`, while the specific reason is written to the PHP error log (never to the HTTP client or the redacted app log, since config loading precedes logger construction).
+- Saves from `/config-mcp` are validated through the same `Config::load()` rules on a temporary file in the configuration directory before the real file is replaced. Invalid JSON, invalid keys (`admin.password_hash`, `mcp.max_request_bytes`, paths, required sections) or unwritable paths are rejected with HTTP `422` / an error page, and the existing configuration file is left unchanged.
 
-Run `php bin/assistant.php doctor --config=<path>` to see detailed check results, including recommended-extension warnings and the HTTPS warning when `require_https=false`.
+Run `php bin/assistant.php doctor --config=<path>` to see detailed check results, including recommended-extension warnings, the HTTPS warning when `require_https=false`, and the administrator-password warning while the default `admin` / `admin` login is active.

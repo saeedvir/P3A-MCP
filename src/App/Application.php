@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Assistant\App;
 
+use Assistant\ConfigUi\ConfigUiController;
 use Assistant\Core\Config;
 use Assistant\Core\Http\HttpRequest;
 use Assistant\Core\Http\HttpResponse;
@@ -26,6 +27,7 @@ final class Application
         private readonly SecurityValidator $validator,
         private readonly Authentication $authentication,
         private readonly Logger $logger,
+        private readonly ConfigUiController $configUi,
     ) {
     }
 
@@ -51,6 +53,9 @@ final class Application
             }
             if ($normalized === $healthEndpoint) {
                 return $this->handleHealth($request);
+            }
+            if ($normalized === '/config-mcp') {
+                return $this->configUi->handle($request, $basePath);
             }
             if ($normalized === '/') {
                 return $this->handleRoot($request);

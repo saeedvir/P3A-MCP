@@ -153,6 +153,9 @@ final class Config
         if (!self::validEndpoint($endpoint)) {
             throw new ConfigException('mcp.endpoint must be an absolute path beginning with "/" without query or fragment.');
         }
+        if (self::isReservedAdminEndpoint($endpoint)) {
+            throw new ConfigException('mcp.endpoint must not use the reserved /config-mcp administration path.');
+        }
         $mcpOut = [
             'transport' => $transport,
             'endpoint' => $endpoint,
@@ -213,6 +216,14 @@ final class Config
             $tokens[] = ['id' => $id, 'token_sha256' => $hash, 'scopes' => array_values(array_unique($scopes))];
         }
         $authOut = ['tokens' => $tokens];
+
+        // admin (password for the /config-mcp web UI; empty = default "admin", which the UI warns about)
+        $admin = self::section($raw, 'admin', false);
+        $adminHash = self::string($admin, 'password_hash', '', 0, 255, 'admin.password_hash');
+        if ($adminHash !== '' && !self::isValidPasswordHash($adminHash)) {
+            throw new ConfigException('admin.password_hash must be a valid password_hash() value (or empty to use the default password, which must be changed).');
+        }
+        $adminOut = ['password_hash' => $adminHash];
 
         // permissions
         $perm = self::section($raw, 'permissions', false);
@@ -408,8 +419,8 @@ final class Config
         // diagnostics
         $diag = self::section($raw, 'diagnostics', false);
         $healthEndpoint = self::string($diag, 'health_endpoint', '/health', 1, 100, 'diagnostics.health_endpoint');
-        if (!self::validEndpoint($healthEndpoint) || $healthEndpoint === $endpoint) {
-            throw new ConfigException('diagnostics.health_endpoint must be a valid path distinct from mcp.endpoint.');
+        if (!self::validEndpoint($healthEndpoint) || $healthEndpoint === $endpoint || self::isReservedAdminEndpoint($healthEndpoint)) {
+            throw new ConfigException('diagnostics.health_endpoint must be a valid path distinct from mcp.endpoint and not the reserved /config-mcp administration path.');
         }
         $diagOut = [
             'public_health' => self::bool($diag, 'public_health', true, 'diagnostics.public_health'),
@@ -420,6 +431,7 @@ final class Config
             'app' => $appOut,
             'mcp' => $mcpOut,
             'auth' => $authOut,
+            'admin' => $adminOut,
             'permissions' => $permissions,
             'workspace' => ['root' => $rootReal],
             'storage' => ['cache_directory' => $cacheDir],
@@ -549,6 +561,17 @@ final class Config
     }
 
     /**
+     * Accept only hashes produced by password_hash() (bcrypt / Argon2). Anything
+     * else (including a plaintext password accidentally pasted into config) is
+     * rejected instead of ever being treated as a usable credential.
+     */
+    private static function isValidPasswordHash(string $hash): bool
+    {
+        $info = password_get_info($hash);
+        return in_array($info['algoName'] ?? '', ['bcrypt', 'argon2i', 'argon2id'], true);
+    }
+
+    /**
      * Validate the database.connections object. Connection names are the allowlist; only these
      * connections can ever be used. Values keep their raw (env-interpolated) form so that
      * credentials are read lazily at connection time and never serialized into safe summaries.
@@ -647,6 +670,11 @@ final class Config
         return preg_match('~^/[A-Za-z0-9_\-./]*$~', $endpoint) === 1
             && !str_contains($endpoint, '..')
             && !str_contains($endpoint, '//');
+    }
+
+    private static function isReservedAdminEndpoint(string $endpoint): bool
+    {
+        return rtrim($endpoint, '/') === '/config-mcp';
     }
 
     private static function isAbsolutePath(string $path): bool
